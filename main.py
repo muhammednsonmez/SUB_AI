@@ -43,7 +43,8 @@ OLLAMA_MODEL = os.environ.get("SUBAI_OLLAMA_MODEL", "qwen3:14b")
 BATCH_SIZE = 20          # tek seferde çevrilen satır sayısı
 CONTEXT_BEFORE = 6       # bağlam: önceki (çevrilmiş) satır sayısı
 CONTEXT_AFTER = 3        # bağlam: sonraki (çevrilmemiş) satır sayısı
-MAX_FAIL_RATIO = 0.03    # bundan fazla satır çevrilemezse videoya gömme yapılmaz
+MAX_FAIL_RATIO = 0.03    # bundan fazla satır çevrilemezse uyarı verilir
+REVIEW_DEFAULT = os.environ.get("SUBAI_REVIEW", "0") == "1"   # çeviri kontrol turu (benchmark sonucuna göre)
 
 # Altyazı biçimi
 MAX_LINE = 42
@@ -709,10 +710,12 @@ def split_by_ratio(text, weights):
 
 
 class Translator:
-    def __init__(self, url=OLLAMA_URL, model=OLLAMA_MODEL):
+    def __init__(self, url=OLLAMA_URL, model=OLLAMA_MODEL, review=None):
         self.url, self.model = url, model
         self.failed_idx = set()
         self.conn_errors = 0
+        self.review_enabled = REVIEW_DEFAULT if review is None else bool(review)
+        self.review_changed = 0
 
     def check(self):
         try:
@@ -878,6 +881,8 @@ class Translator:
         units = group_sentences(cues)
         useg = [{"text": " ".join(cues[i]["text"] for i in u)} for u in units]
         self._translate_units(useg, src, tgt, ctx, cache_path)
+        if self.review_enabled:
+            self.review(useg, src, tgt, ctx, cache_path.with_name(cache_path.stem + ".review.json"))
         for u, us in zip(units, useg):
             parts = split_by_ratio(us.get("tr") or "", [len(cues[i]["text"]) for i in u])
             for i, part in zip(u, parts):
@@ -949,6 +954,75 @@ class Translator:
         for s, t in zip(segs, out):
             s["tr"] = t
         return segs
+
+    # -- ikinci tur: düzeltme -----------------------------------------------
+    def review(self, useg, src, tgt, ctx, cache_path):
+        """Taslak çeviriyi kaynakla karşılaştırıp yalnızca hatalı cümleleri düzeltir (anlam, kelime seçimi,
+        dil bilgisi, terim tutarlılığı). Doğru cümleler aynen kalır."""
+        sn, tn = LANG_NAMES.get(src, src), LANG_NAMES.get(tgt, tgt)
+        terms = "\n".join(f"- {k} => {v}" for k, v in ctx["terms"].items()) or "(none)"
+        system = (
+            f"You are a senior subtitle editor checking a {sn} to {tn} translation.\n"
+            f"Story context: {ctx.get('synopsis') or '(unknown)'}\n"
+            f"Names: {', '.join(ctx['names']) or '(none)'}\nGlossary (must be used):\n{terms}\n\n"
+            "For each item you get the source sentence and a draft translation. Fix ONLY real errors: wrong meaning, "
+            "wrong word choice for this context, missing or added meaning, grammar mistakes, unnatural phrasing, "
+            "names/terms not matching the glossary. If a draft is correct, return it unchanged. Keep subtitles "
+            "concise. Return exactly one translation per item, same order.\n"
+            'Output JSON only: {"translations": ["...", "..."]}'
+        )
+        blob = json.dumps([u.get("tr") for u in useg], ensure_ascii=False) + system + self.model
+        fp = hashlib.md5(blob.encode("utf-8")).hexdigest()
+        done = {}
+        if cache_path.exists():
+            try:
+                d = json.loads(cache_path.read_text(encoding="utf-8"))
+                if d.get("fp") == fp:
+                    done = {int(k): v for k, v in d.get("out", {}).items()}
+            except Exception:
+                done = {}
+
+        def save():
+            tmp = cache_path.with_suffix(".tmp")
+            tmp.write_text(json.dumps({"fp": fp, "out": done}, ensure_ascii=False), encoding="utf-8")
+            os.replace(tmp, cache_path)
+
+        info(f"Çeviri kontrol ediliyor ({self.model})...")
+        size = 15
+        with tqdm(total=len(useg), unit="cümle", desc="Kontrol", ncols=80) as pbar:
+            for i in range(0, len(useg), size):
+                check_cancel()
+                j = min(i + size, len(useg))
+                if all(k in done for k in range(i, j)):
+                    pbar.update(j - i)
+                    continue
+                items = [{"src": useg[k]["text"], "draft": useg[k].get("tr") or ""} for k in range(i, j)]
+                res = None
+                try:
+                    raw = ollama_chat(self.url, self.model, system,
+                                      f"Check these {len(items)} items:\n{json.dumps(items, ensure_ascii=False)}")
+                    res = parse_json(raw)
+                except (urllib.error.URLError, OSError, TimeoutError) as e:
+                    warn(f"Kontrol turu atlandı (Ollama hatası: {str(e)[:80]}).")
+                    break
+                tr = res.get("translations") if isinstance(res, dict) else None
+                ok_batch = isinstance(tr, list) and len(tr) == len(items)
+                for k in range(i, j):
+                    draft = useg[k].get("tr") or ""
+                    new = " ".join(str(tr[k - i]).split()) if ok_batch and isinstance(tr[k - i], str) else draft
+                    # güvenlik: boş ya da uzunluğu çok değişen düzeltmeyi kabul etme
+                    if not new or not (0.4 <= len(new) / max(len(draft), 1) <= 2.2):
+                        new = draft
+                    done[k] = new
+                save()
+                pbar.update(j - i)
+        changed = 0
+        for k, u in enumerate(useg):
+            if k in done and done[k] != (u.get("tr") or ""):
+                u["tr"] = done[k]
+                changed += 1
+        self.review_changed = changed
+        print(f"Kontrol turu: {changed}/{len(useg)} cümle düzeltildi.")
 
     @staticmethod
     def _consistency_report(segs, ctx):

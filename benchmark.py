@@ -361,6 +361,7 @@ def main():
     ap.add_argument("--llm", default=M.OLLAMA_MODEL, help="virgülle ayrılmış Ollama modelleri")
     ap.add_argument("--target", default="tr")
     ap.add_argument("--skip-llm", action="store_true")
+    ap.add_argument("--review", action="store_true", help="çeviri kontrol turunu da ölç (önce/sonra)")
     ap.add_argument("--worker", nargs=4)
     a = ap.parse_args()
     if a.worker:
@@ -456,7 +457,7 @@ def main():
                 safe = re.sub(r"[^\w.-]+", "_", llm)
                 cache = RES / f"{stem}.{safe}.cache.json"
                 rm(cache)
-                tr = M.Translator(model=llm)
+                tr = M.Translator(model=llm, review=False)
                 t0 = time.time()
                 with PeakMonitor() as mon:
                     ctx = tr.build_context(cues, data["language"], a.target, RES / f"{stem}.{safe}.glossary.json")
@@ -466,16 +467,29 @@ def main():
                 row = {"llm": llm, "chrf": chrf(" ".join(t for _, _, t in hyp), tgt_text), "seconds": secs,
                        "lines_per_s": len(cues) / max(secs, 1e-6), "failed": len(tr.failed_idx),
                        "vram_mb": mon.vram or None}
-                llm_rows.append(row)
                 M.ok(f"chrF {row['chrf']:.1f} | {secs:.0f} sn | {row['lines_per_s']:.2f} satır/sn | VRAM {fmt(row['vram_mb'], 0)} MB")
+                if a.review:
+                    rm(cache.with_name(cache.stem + ".review.json"))
+                    tr.review_enabled = True
+                    t1 = time.time()
+                    tr.translate(cues, data["language"], a.target, ctx, cache)  # taslaklar önbellekten, sadece kontrol
+                    row["review_s"] = time.time() - t1
+                    hyp2 = M.write_srt(cues, RES / f"{stem}.{safe}.review.{a.target}.srt", key="tr")
+                    row["chrf_review"] = chrf(" ".join(t for _, _, t in hyp2), tgt_text)
+                    row["review_changed"] = tr.review_changed
+                    M.ok(f"kontrol turu sonrası chrF {row['chrf_review']:.1f} ({row['chrf_review'] - row['chrf']:+.1f}) | "
+                         f"+{row['review_s']:.0f} sn | {tr.review_changed} cümle değişti")
+                llm_rows.append(row)
                 ollama_unload_all()
             if llm_rows:
                 md.append(f"\n**Çeviri** ({len(cues0)} satır, transkript: {first_ok['config'] if first_ok else '?'})\n")
-                md.append("| Model | chrF ↑ | Süre sn | Satır/sn | Çevrilemeyen | VRAM MB |")
-                md.append("|---|---|---|---|---|---|")
+                md.append("| Model | chrF ↑ | Kontrol turu sonrası chrF | Süre sn | Kontrol +sn | Satır/sn | VRAM MB |")
+                md.append("|---|---|---|---|---|---|---|")
                 for r in llm_rows:
-                    md.append(f"| {r['llm']} | {r['chrf']:.1f} | {r['seconds']:.0f} | {r['lines_per_s']:.2f} | "
-                              f"{r['failed']} | {fmt(r['vram_mb'], 0)} |")
+                    rv = (f"{r['chrf_review']:.1f} ({r['chrf_review'] - r['chrf']:+.1f}, {r['review_changed']} değişti)"
+                          if "chrf_review" in r else "-")
+                    md.append(f"| {r['llm']} | {r['chrf']:.1f} | {rv} | {r['seconds']:.0f} | "
+                              f"{fmt(r.get('review_s'), 0)} | {r['lines_per_s']:.2f} | {fmt(r['vram_mb'], 0)} |")
             clip_res["llm"] = llm_rows
         md.append("")
         results["clips"].append(clip_res)

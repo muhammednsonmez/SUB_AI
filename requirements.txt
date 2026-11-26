@@ -3,4 +3,4 @@ tqdm
 colorama
 numpy
 psutil
-gradio>=4.44
+gradio>=4.44,<7

@@ -26,3 +26,6 @@ Thumbs.db
 
 # Benchmark data
 bench/
+
+# Local app settings
+settings.json
