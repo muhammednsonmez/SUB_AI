@@ -1,256 +1,1169 @@
+"""
+SUB_AI - Otomatik altyazı (.srt) üretici + tutarlı çevirmen
+
+Akış:
+  0) Tüm sorular en başta; ön kontroller (GPU, Ollama) ilk dakikada yapılır.
+  1) Seçilen ses izinden ses çıkar (5.1 ise diyalog/center kanalı)
+  2) Faster-Whisper ile kelime zaman damgalı transkript + VAD ile gerçek konuşma bölgeleri
+  3) Altyazı satırları KELİME zamanlarından kurulur (duraklamada/cümle sonunda kesilir) ve
+     konuşma bölgelerine oturtulur -> altyazı konuşmadan önce çıkmaz, sessizlikte ekranda kalmaz
+  4) Ollama'daki yerel LLM ile satır satır, bağlamlı ve sözlüklü çeviri (zamanlar aynen korunur)
+  5) VLC'de "Altyazı Dosyası Ekle" ile açılacak .srt dosyası
+
+Test modu:  python main.py --test
+"""
 import os
 import sys
-import logging
-import argparse
-import subprocess
 import re
+import gc
+import json
 import time
+import bisect
+import hashlib
+import logging
+import subprocess
+import urllib.request
+import urllib.error
 from pathlib import Path
-from datetime import timedelta
 
-# External Libraries
-from faster_whisper import WhisperModel
-from tqdm import tqdm
-from colorama import Fore, Style, init
+try:
+    sys.stdout.reconfigure(encoding="utf-8")
+except Exception:
+    pass
 
-# Initialize Colors
+BASE_DIR = Path(__file__).resolve().parent
+INPUT_DIR = BASE_DIR / "inputs"
+OUTPUT_DIR = BASE_DIR / "outputs"
+VIDEO_EXTENSIONS = {".mp4", ".mov", ".avi", ".mkv", ".flv", ".webm", ".m4v", ".ts"}
+
+# --- Ayarlar (ortam değişkeniyle değiştirilebilir) ---
+OLLAMA_URL = os.environ.get("SUBAI_OLLAMA_URL", "http://localhost:11434")
+OLLAMA_MODEL = os.environ.get("SUBAI_OLLAMA_MODEL", "qwen3:14b")
+BATCH_SIZE = 20          # tek seferde çevrilen satır sayısı
+CONTEXT_BEFORE = 6       # bağlam: önceki (çevrilmiş) satır sayısı
+CONTEXT_AFTER = 3        # bağlam: sonraki (çevrilmemiş) satır sayısı
+MAX_FAIL_RATIO = 0.03    # bundan fazla satır çevrilemezse videoya gömme yapılmaz
+
+# Altyazı biçimi
+MAX_LINE = 42
+MAX_CHARS = 84
+MAX_DUR = 7.0
+MIN_DUR = 1.0
+PAUSE_SPLIT = 0.6      # bu kadar sessizlikte altyazı satırı kesilir
+READ_CPS = 17.0        # okuma hızı (karakter/sn)
+
+LANG_NAMES = {
+    "tr": "Turkish", "en": "English", "de": "German", "fr": "French", "es": "Spanish",
+    "it": "Italian", "pt": "Portuguese", "ru": "Russian", "ja": "Japanese", "ko": "Korean",
+    "zh": "Chinese", "ar": "Arabic", "nl": "Dutch", "pl": "Polish", "sv": "Swedish",
+    "hi": "Hindi", "uk": "Ukrainian", "el": "Greek", "he": "Hebrew", "fa": "Persian",
+}
+ISO3_TO_2 = {
+    "eng": "en", "tur": "tr", "deu": "de", "ger": "de", "fra": "fr", "fre": "fr", "spa": "es",
+    "ita": "it", "por": "pt", "rus": "ru", "jpn": "ja", "kor": "ko", "zho": "zh", "chi": "zh",
+    "ara": "ar", "nld": "nl", "dut": "nl", "pol": "pl", "swe": "sv", "hin": "hi", "ukr": "uk",
+    "ell": "el", "gre": "el", "heb": "he", "fas": "fa", "per": "fa",
+}
+
+
+# ---------------------------------------------------------------------------
+# Windows: cuBLAS / cuDNN DLL klasörlerini tanıt (pip veya NVIDIA kurulumu)
+# ---------------------------------------------------------------------------
+def _register_nvidia_dlls():
+    if sys.platform != "win32":
+        return
+    dirs = []
+    try:
+        import site
+        roots = list(site.getsitepackages()) + [site.getusersitepackages()]
+    except Exception:
+        roots = []
+    roots += [p for p in sys.path if p]
+    for root in roots:
+        nv = Path(root) / "nvidia"
+        if nv.is_dir():
+            dirs += list(nv.glob("*/bin"))
+    cuda_path = os.environ.get("CUDA_PATH")
+    if cuda_path:
+        dirs.append(Path(cuda_path) / "bin")
+    cudnn_root = Path(os.environ.get("ProgramFiles", r"C:\Program Files")) / "NVIDIA" / "CUDNN"
+    if cudnn_root.is_dir():
+        dirs += list(cudnn_root.glob("v*/bin/*")) + list(cudnn_root.glob("v*/bin"))
+    for d in dirs:
+        try:
+            if not d.is_dir():
+                continue
+            if not (any(d.glob("cudnn*64_9.dll")) or any(d.glob("cublas64_12.dll"))):
+                continue
+            os.add_dll_directory(str(d))
+            os.environ["PATH"] = str(d) + os.pathsep + os.environ.get("PATH", "")
+        except Exception:
+            pass
+
+
+_register_nvidia_dlls()
+
+from faster_whisper import WhisperModel  # noqa: E402
+from tqdm import tqdm  # noqa: E402
+from colorama import Fore, Style, init  # noqa: E402
+
 init(autoreset=True)
-
-# Logging Setup
 logging.basicConfig(level=logging.INFO, format="%(message)s", handlers=[logging.StreamHandler(sys.stdout)])
 logger = logging.getLogger(__name__)
 logging.getLogger("faster_whisper").setLevel(logging.ERROR)
 
-# Directory Setup
-BASE_DIR = Path(__file__).parent
-INPUT_DIR = BASE_DIR / "inputs"
-OUTPUT_DIR = BASE_DIR / "outputs"
-VIDEO_EXTENSIONS = {'.mp4', '.mov', '.avi', '.mkv', '.flv', '.webm'}
 
-class VideoAutoSubtitler:
-    def __init__(self, model_size="medium", device="auto", compute_type="int8"):
-        self.model_size = model_size
-        print(f"{Fore.CYAN}Loading Model ({model_size}) on {device.upper()}...{Style.RESET_ALL}")
+def info(msg):
+    print(f"{Fore.CYAN}{msg}{Style.RESET_ALL}")
+
+
+def ok(msg):
+    print(f"{Fore.GREEN}{msg}{Style.RESET_ALL}")
+
+
+def warn(msg):
+    print(f"{Fore.YELLOW}{msg}{Style.RESET_ALL}")
+
+
+def err(msg):
+    print(f"{Fore.RED}{msg}{Style.RESET_ALL}")
+
+
+def ask(prompt, default=""):
+    v = input(prompt).strip()
+    return v or default
+
+
+def keep_awake(on=True):
+    """Uzun işlemde Windows'un uykuya geçmesini engeller."""
+    if sys.platform != "win32":
+        return
+    try:
+        import ctypes
+        ctypes.windll.kernel32.SetThreadExecutionState(0x80000001 if on else 0x80000000)
+    except Exception:
+        pass
+
+
+# ---------------------------------------------------------------------------
+# ffprobe
+# ---------------------------------------------------------------------------
+def probe(video_path):
+    r = subprocess.run(
+        ["ffprobe", "-v", "error", "-show_entries",
+         "stream=index,codec_type,codec_name,channels,width,height:stream_tags=language,title:format=duration",
+         "-of", "json", str(video_path)],
+        capture_output=True, text=True)
+    if r.returncode != 0:
+        err("ffprobe başarısız (FFmpeg kurulu ve PATH'te mi?):\n" + r.stderr[-500:])
+        sys.exit(1)
+    d = json.loads(r.stdout)
+    video = next((s for s in d.get("streams", []) if s.get("codec_type") == "video"), {})
+    audios = []
+    for s in d.get("streams", []):
+        if s.get("codec_type") == "audio":
+            tags = s.get("tags") or {}
+            lang = (tags.get("language") or "").lower()
+            audios.append({"n": len(audios), "lang": ISO3_TO_2.get(lang, lang[:2]), "lang_raw": lang,
+                           "ch": int(s.get("channels") or 2), "codec": s.get("codec_name", "?"),
+                           "title": tags.get("title", "")})
+    try:
+        duration = float((d.get("format") or {}).get("duration") or 0)
+    except ValueError:
+        duration = 0.0
+    return {"duration": duration, "w": int(video.get("width") or 1920), "h": int(video.get("height") or 1080),
+            "has_video": bool(video), "audios": audios}
+
+
+def choose_audio(audios, src):
+    if not audios:
+        err("Videoda ses akışı yok!")
+        sys.exit(1)
+    if len(audios) == 1:
+        return 0
+    default = 0
+    if src:
+        for a in audios:
+            if a["lang"] == src[:2]:
+                default = a["n"]
+                break
+    print(f"{Fore.CYAN}SES İZLERİ:{Style.RESET_ALL}")
+    for a in audios:
+        mark = " (önerilen)" if a["n"] == default else ""
+        print(f"  [{a['n'] + 1}] {a['lang_raw'] or '??'} | {a['codec']} | {a['ch']} kanal | {a['title']}{mark}")
+    c = ask(f"Ses izi [Enter = {default + 1}]: ", str(default + 1))
+    try:
+        n = int(c) - 1
+        return n if 0 <= n < len(audios) else default
+    except ValueError:
+        return default
+
+
+# ---------------------------------------------------------------------------
+# Altyazı biçimlendirme (bölme, satır kırma, zamanlama)
+# ---------------------------------------------------------------------------
+def fmt_ts(seconds):
+    ms = int(round(max(0.0, seconds) * 1000))
+    h, ms = divmod(ms, 3600000)
+    m, ms = divmod(ms, 60000)
+    s, ms = divmod(ms, 1000)
+    return f"{h:02}:{m:02}:{s:02},{ms:03}"
+
+
+def _split_points(text, parts):
+    """Metni `parts` parçaya bölecek boşluk indekslerini döndürür (noktalama tercih edilir)."""
+    cuts, prev, n = [], 0, len(text)
+    for k in range(1, parts):
+        ideal = round(k * n / parts)
+        best, best_score = None, 1e9
+        for s in range(max(prev + 1, ideal - 20), min(n - 1, ideal + 20) + 1):
+            if text[s] != " ":
+                continue
+            score = abs(s - ideal)
+            if text[s - 1] in ".!?…":
+                score -= 12
+            elif text[s - 1] in ",;:—-":
+                score -= 6
+            if score < best_score:
+                best, best_score = s, score
+        if best is None:
+            sp = text.find(" ", max(prev + 1, ideal))
+            if sp == -1:
+                sp = text.rfind(" ", prev + 1, ideal)
+            best = sp if sp != -1 else None
+        if best is None:
+            break
+        cuts.append(best)
+        prev = best
+    return cuts
+
+
+def wrap_lines(text):
+    text = " ".join(text.split())
+    if len(text) <= MAX_LINE:
+        return text
+    cut = _split_points(text, 2)
+    if not cut:
+        return text
+    c = cut[0]
+    return text[:c].strip() + "\n" + text[c:].strip()
+
+
+class Speech:
+    """VAD ile bulunan konuşma bölgeleri: altyazıyı gerçek konuşmaya oturtmak için."""
+
+    def __init__(self, regions):
+        self.r = sorted((float(a), float(b)) for a, b in (regions or []))
+        self.starts = [a for a, _ in self.r]
+
+    def overlap(self, a, b):
+        i = max(0, bisect.bisect_right(self.starts, a) - 1)
+        tot = 0.0
+        while i < len(self.r) and self.r[i][0] < b:
+            tot += max(0.0, min(b, self.r[i][1]) - max(a, self.r[i][0]))
+            i += 1
+        return tot
+
+    def snap(self, a, b):
+        """Başlangıç sessizliğe düşmüşse ilk konuşma anına; bitiş konuşma bittikten çok sonraysa konuşma sonuna çeker."""
+        if not self.r:
+            return a, b
+        i = bisect.bisect_right(self.starts, a) - 1
+        inside = i >= 0 and self.r[i][0] - 0.1 <= a <= self.r[i][1] + 0.1
+        if not inside:
+            j = bisect.bisect_left(self.starts, a)
+            if j < len(self.r) and self.r[j][0] < b:
+                a = self.r[j][0]
+        k = bisect.bisect_left(self.starts, b) - 1
+        if k >= 0 and self.r[k][0] >= a - 0.1 and b > self.r[k][1] + 0.3:
+            b = max(a + 0.3, self.r[k][1] + 0.15)
+        return a, b
+
+
+def _wtext(ws):
+    return "".join(w[2] for w in ws).strip()
+
+
+def words_to_cues(segments, speech=None):
+    """Altyazı satırlarını kelime zaman damgalarından kurar.
+
+    Satır şu durumlarda kesilir: konuşmada >=0.6 sn duraklama, cümle sonu, 84 karakter veya 7 saniye sınırı.
+    Böylece altyazı konuşma başlamadan çıkmaz, konuşma bitince ekranda asılı kalmaz.
+    """
+    words = []
+    for s in segments:
+        for w in s.get("words") or []:
+            st, en, tx = w
+            if tx.strip():
+                words.append((float(st), float(en), tx))
+    groups, cur = [], []
+    for w in words:
+        if cur:
+            gap = w[0] - cur[-1][1]
+            cur_t = _wtext(cur)
+            ends_sent = cur_t[-1:] in ".?!…"
+            if gap >= PAUSE_SPLIT or (ends_sent and (len(cur_t) >= 20 or gap >= 0.3)):
+                groups.append(cur)
+                cur = []
+            elif len(cur_t) + len(w[2]) > MAX_CHARS or w[1] - cur[0][0] > MAX_DUR:
+                k = max((i for i in range(len(cur)) if cur[i][2].rstrip()[-1:] in ",;:" and i >= len(cur) // 2),
+                        default=None)
+                if k is not None and k < len(cur) - 1:
+                    groups.append(cur[:k + 1])
+                    cur = cur[k + 1:]
+                else:
+                    groups.append(cur)
+                    cur = []
+        cur.append(w)
+    if cur:
+        groups.append(cur)
+
+    # Tek başına kalan 1-2 kelimelik yarım parçaları ("Why do") hemen ardından gelen satıra ekle
+    merged, i = [], 0
+    while i < len(groups):
+        g = groups[i]
+        if (i + 1 < len(groups) and len(g) <= 2 and _wtext(g)[-1:] not in ".?!…"
+                and groups[i + 1][0][0] - g[-1][1] <= 1.5
+                and len(_wtext(g)) + len(_wtext(groups[i + 1])) <= MAX_CHARS + 10):
+            groups[i + 1] = g + groups[i + 1]
+        else:
+            merged.append(g)
+        i += 1
+
+    sp = Speech(speech) if speech else None
+    cues = []
+    for g in merged:
+        text = clean_text(_wtext(g))
+        if not text:
+            continue
+        a, b = g[0][0], g[-1][1]
+        if sp:
+            a, b = sp.snap(a, b)
+            if sp.overlap(a, b) < 0.1:  # konuşma yok: müzik/efekt üzerine uydurulmuş metin
+                continue
+        cues.append({"start": round(a, 3), "end": round(b, 3), "text": text})
+    return cues
+
+
+def finalize_cues(items):
+    """Okunabilir süre (en az 1 sn, ~17 karakter/sn), kısa kuyruk (en fazla +1.5 sn), çakışma yok."""
+    items = sorted(items, key=lambda x: x[0])
+    out = []
+    for i, (a, b, t) in enumerate(items):
+        e = max(b + 0.2, a + max(MIN_DUR, len(t) / READ_CPS))
+        e = min(e, b + 1.5)
+        if i + 1 < len(items):
+            e = min(e, items[i + 1][0] - 0.05)
+        e = max(e, a + 0.5)
+        out.append((a, e, t))
+    return out
+
+
+def write_srt(cues, path, key="text"):
+    items = [(c["start"], c["end"], c.get(key) or "") for c in cues if (c.get(key) or "").strip()]
+    final = finalize_cues(items)
+    with open(path, "w", encoding="utf-8-sig") as f:  # BOM: VLC ve Windows Türkçe karakterleri doğru okur
+        for i, (a, b, t) in enumerate(final, 1):
+            f.write(f"{i}\n{fmt_ts(a)} --> {fmt_ts(b)}\n{wrap_lines(t)}\n\n")
+    return final
+
+
+# ---------------------------------------------------------------------------
+# Metin temizleme
+# ---------------------------------------------------------------------------
+HALLUCINATION_RE = re.compile(
+    r"amara\.org|subtitles? by|altyaz[ıi]\s+m\.k\.|thanks? for watching|izlediğiniz için teşekkür",
+    re.IGNORECASE,
+)
+
+
+def clean_text(text):
+    text = re.sub(r"[\(\[\{].*?[\)\]\}]", "", text)
+    text = re.sub(r"[🎵🎼🎶🎸🎹🎺📢♪♫]", "", text)
+    text = " ".join(text.split()).strip()
+    if HALLUCINATION_RE.search(text):
+        return ""
+    return text
+
+
+def dedupe(segs):
+    """Whisper'ın takıldığı tekrar döngülerini (aynı satırın ardı ardına 3+ kez gelmesi) temizler."""
+    out, run = [], 0
+    for s in segs:
+        if out and s["text"].strip().lower() == out[-1]["text"].strip().lower():
+            run += 1
+            if run >= 2:
+                continue
+        else:
+            run = 0
+        out.append(s)
+    return out
+
+
+# ---------------------------------------------------------------------------
+# Ses çıkarma
+# ---------------------------------------------------------------------------
+def extract_audio(video_path, audio_path, audio_n, channels):
+    info("Ses çıkarılıyor...")
+    base = ["ffmpeg", "-hide_banner", "-i", str(video_path), "-map", f"0:a:{audio_n}", "-vn"]
+    tail = ["-ac", "1", "-ar", "16000", str(audio_path), "-y"]
+    if channels >= 6:
+        # 5.1/7.1: diyalog ağırlıklı olarak center (FC) kanalındadır
+        af = "pan=mono|c0=FC,highpass=f=100,lowpass=f=7500,dynaudnorm"
+    else:
+        af = "highpass=f=80,lowpass=f=7500,dynaudnorm"
+    r = subprocess.run(base + ["-af", af] + tail, capture_output=True, text=True)
+    if r.returncode != 0 and channels >= 6:
+        warn("Center kanal filtresi başarısız, standart karışıma dönülüyor...")
+        r = subprocess.run(base + tail, capture_output=True, text=True)
+    if r.returncode != 0 or not audio_path.exists():
+        err("Ses çıkarılamadı:\n" + r.stderr[-1200:])
+        sys.exit(1)
+
+
+# ---------------------------------------------------------------------------
+# Whisper
+# ---------------------------------------------------------------------------
+def cuda_count():
+    try:
+        import ctranslate2
+        return ctranslate2.get_cuda_device_count()
+    except Exception:
+        return 0
+
+
+class Transcriber:
+    def __init__(self, model_size, use_gpu, compute_type="float16", allow_cpu_fallback=False):
+        self.model, self.device, self.model_size = None, "cpu", model_size
+        if use_gpu:
+            print(f"{Fore.CYAN}Model yükleniyor ({model_size}, {compute_type}) - GPU...{Style.RESET_ALL}")
+            try:
+                m = WhisperModel(model_size, device="cuda", compute_type=compute_type)
+                self._warmup(m)  # DLL hataları genelde ilk çalıştırmada ortaya çıkar
+                self.model, self.device = m, "cuda"
+            except Exception as e:
+                if not allow_cpu_fallback:
+                    raise RuntimeError(str(e))
+                err(f"GPU başlatılamadı: {str(e)[:300]}")
+        if self.model is None:
+            print(f"{Fore.CYAN}Model yükleniyor ({model_size}) - CPU...{Style.RESET_ALL}")
+            self.model = WhisperModel(model_size, device="cpu", compute_type="int8",
+                                      cpu_threads=min(os.cpu_count() or 4, 16))
+        ok(f"Whisper hazır: {self.device.upper()}")
+
+    @staticmethod
+    def _warmup(m):
+        import numpy as np
+        segs, _ = m.transcribe(np.zeros(16000, dtype="float32"), beam_size=1)
+        list(segs)
+
+    def detect_language(self, audio):
+        """Filmin başındaki müzik/sessizlik yanıltmasın diye birden çok konuşma noktasından dil tespiti."""
         try:
-            if device == "cpu" and compute_type == "float16":
-                compute_type = "int8"
-            self.model = WhisperModel(model_size, device=device, compute_type=compute_type)
-            print(f"{Fore.GREEN}✅ Model Ready on {device.upper()}!{Style.RESET_ALL}")
+            lang, prob, _ = self.model.detect_language(audio, vad_filter=True, language_detection_segments=6)
+            print(f"Dil tespiti: {Fore.MAGENTA}{lang.upper()}{Style.RESET_ALL} (güven: {prob:.2f})")
+            return lang
         except Exception as e:
-            # FALLBACK MECHANISM
-            if device == "cuda":
-                print(f"{Fore.RED}⚠️ GPU/CUDA Error: {e}{Style.RESET_ALL}")
-                print(f"{Fore.YELLOW}🔄 Switching to CPU mode automatically...{Style.RESET_ALL}")
-                try:
-                    self.model = WhisperModel(model_size, device="cpu", compute_type="int8")
-                    print(f"{Fore.GREEN}✅ Model Ready on CPU (Fallback)!{Style.RESET_ALL}")
-                except Exception as ex_cpu:
-                    logger.error(f"Critical Error on CPU: {ex_cpu}")
-                    sys.exit(1)
-            else:
-                logger.error(f"Critical Error: {e}")
-                sys.exit(1)
+            warn(f"Çoklu dil tespiti kullanılamadı ({str(e)[:80]}); otomatik algılamaya bırakılıyor.")
+        return None
 
-    def extract_audio(self, video_path: Path, audio_path: Path):
-        print(f"{Fore.YELLOW}Extracting audio...{Style.RESET_ALL}")
-        command = ["ffmpeg", "-i", str(video_path), "-ab", "160k", "-ac", "1", "-ar", "16000", "-vn", str(audio_path), "-y"]
-        subprocess.run(command, stderr=subprocess.DEVNULL, stdout=subprocess.DEVNULL, check=True)
+    def transcribe(self, audio_path, language=None, names=None):
+        from faster_whisper import decode_audio
+        from faster_whisper.vad import get_speech_timestamps, VadOptions
 
-    def format_timestamp(self, seconds: float):
-        td = timedelta(seconds=seconds)
-        total_seconds = int(td.total_seconds())
-        hours = total_seconds // 3600
-        minutes = (total_seconds % 3600) // 60
-        secs = total_seconds % 60
-        millis = int(td.microseconds / 1000)
-        return f"{hours:02}:{minutes:02}:{secs:02},{millis:03}"
+        audio = decode_audio(str(audio_path), sampling_rate=16000)
+        if not language:
+            language = self.detect_language(audio)
+        info("Konuşma bölgeleri tespit ediliyor (VAD)...")
+        sp = get_speech_timestamps(audio, VadOptions(min_silence_duration_ms=300, speech_pad_ms=0))
+        speech = [[round(x["start"] / 16000, 3), round(x["end"] / 16000, 3)] for x in sp]
 
-    def clean_text(self, text):
-
-        text = re.sub(r'[\(\[\{].*?[\)\]\}]', '', text)
-
-        text = re.sub(r'[🎵🎼🎶🎸🎹🎺📢]', '', text)
-
-        return text.strip()
-
-    def generate_srt(self, audio_path: Path, srt_path: Path, task="transcribe", language=None):
-        print(f"{Fore.YELLOW}📝 Transcribing... (Lang: {language or 'Auto'} -> Mode: {task}){Style.RESET_ALL}")
-        
-        prompt = "This video contains clear human speech and dialogue. Ignore music."
-        
-        segments, info = self.model.transcribe(
-            str(audio_path), 
-            beam_size=5, 
-            task=task, 
+        prompt = ("Names and terms: " + ", ".join(names[:40]) + ".") if names else None
+        print(f"{Fore.YELLOW}Transkript çıkarılıyor... (dil: {language or 'otomatik'}){Style.RESET_ALL}")
+        segments, inf = self.model.transcribe(
+            audio,
+            beam_size=5,
+            task="transcribe",
             language=language,
             vad_filter=True,
-            vad_parameters=dict(min_silence_duration_ms=500),
+            vad_parameters=dict(min_silence_duration_ms=500, speech_pad_ms=200),
             initial_prompt=prompt,
             condition_on_previous_text=False,
-            word_timestamps=True
+            word_timestamps=True,
+            hallucination_silence_threshold=2.0,
+        )
+        print(f"Dil: {Fore.MAGENTA}{inf.language.upper()}{Style.RESET_ALL} | Süre: {inf.duration:.0f}s")
+        out = []
+        with tqdm(total=inf.duration, unit="s", desc="Transkript", ncols=80,
+                  bar_format="{l_bar}{bar}| {n_fmt}/{total_fmt} [{elapsed}<{remaining}]") as pbar:
+            for seg in segments:
+                text = seg.text.strip()
+                if text and not HALLUCINATION_RE.search(text):
+                    words = [[round(w.start, 3), round(w.end, 3), w.word] for w in (seg.words or [])]
+                    if not words:
+                        words = [[round(seg.start, 3), round(seg.end, 3), " " + text]]
+                    out.append({"start": round(seg.start, 3), "end": round(seg.end, 3), "text": text, "words": words})
+                step = min(seg.end, inf.duration) - pbar.n
+                if step > 0:
+                    pbar.update(step)
+            if pbar.n < inf.duration:
+                pbar.update(inf.duration - pbar.n)
+        return {"version": 2, "language": inf.language, "duration": inf.duration,
+                "segments": dedupe(out), "speech": speech}
+
+
+# ---------------------------------------------------------------------------
+# Çeviri (Ollama, yerel LLM)
+# ---------------------------------------------------------------------------
+class TranslationAbort(Exception):
+    pass
+
+
+def ollama_chat(url, model, system, user, json_mode=True, timeout=900, keep_alive="30m",
+                temperature=0.0, retries=3):
+    payload = {
+        "model": model, "stream": False, "keep_alive": keep_alive,
+        "messages": [{"role": "system", "content": system}, {"role": "user", "content": user}],
+        "options": {"temperature": temperature, "seed": 42, "num_ctx": 4096},
+    }
+    if json_mode:
+        payload["format"] = "json"
+    if "qwen3" in model.lower():
+        payload["think"] = False  # düşünme modu çeviriyi gereksiz yavaşlatır
+    data = json.dumps(payload).encode("utf-8")
+    last = None
+    for attempt in range(retries):
+        try:
+            req = urllib.request.Request(url.rstrip("/") + "/api/chat", data=data,
+                                         headers={"Content-Type": "application/json"})
+            with urllib.request.urlopen(req, timeout=timeout) as r:
+                return json.loads(r.read().decode("utf-8"))["message"]["content"]
+        except (urllib.error.URLError, OSError, TimeoutError) as e:
+            last = e
+            time.sleep(5 * (attempt + 1))
+    raise last
+
+
+def parse_json(text):
+    text = re.sub(r"<think>.*?</think>", "", text or "", flags=re.S).strip()
+    try:
+        return json.loads(text)
+    except Exception:
+        m = re.search(r"\{.*\}", text, re.S)
+        if m:
+            try:
+                return json.loads(m.group(0))
+            except Exception:
+                return None
+    return None
+
+
+def load_global_glossary():
+    """BASE_DIR/glossary.txt: 'Kaynak = Hedef' satırları veya sadece değişmeyecek isimler."""
+    names, terms = [], {}
+    p = BASE_DIR / "glossary.txt"
+    if p.exists():
+        for line in p.read_text(encoding="utf-8").splitlines():
+            line = line.strip()
+            if not line or line.startswith("#"):
+                continue
+            if "=" in line:
+                a, b = line.split("=", 1)
+                if a.strip() and b.strip():
+                    terms[a.strip()] = b.strip()
+            else:
+                names.append(line)
+    return names, terms
+
+
+def sample_text(segs, limit=12000, chunks=20):
+    full = " / ".join(s["text"] for s in segs)
+    if len(full) <= limit:
+        return full
+    size = limit // chunks
+    step = (len(full) - size) / (chunks - 1)
+    return " [...] ".join(full[int(i * step): int(i * step) + size] for i in range(chunks))
+
+
+class Translator:
+    def __init__(self, url=OLLAMA_URL, model=OLLAMA_MODEL):
+        self.url, self.model = url, model
+        self.failed_idx = set()
+        self.conn_errors = 0
+
+    def check(self):
+        try:
+            with urllib.request.urlopen(self.url.rstrip("/") + "/api/tags", timeout=5) as r:
+                installed = [m["name"] for m in json.loads(r.read().decode("utf-8")).get("models", [])]
+        except Exception:
+            err("Ollama'ya ulaşılamadı (" + self.url + "). Ollama uygulaması açık mı?")
+            return False
+        if any(n == self.model or n == self.model + ":latest" or n.split(":")[0] == self.model for n in installed):
+            return True
+        if not installed:
+            err(f"Ollama'da hiç model yok. Çalıştır: ollama pull {self.model}")
+            return False
+        warn(f"'{self.model}' kurulu değil. Kurulu modeller:")
+        for i, n in enumerate(installed, 1):
+            print(f"  {i}. {n}")
+        print(f"  (Önerilen: ollama pull {self.model})")
+        c = ask("Model numarası (Enter = çeviriyi atla): ")
+        if c.isdigit() and 1 <= int(c) <= len(installed):
+            self.model = installed[int(c) - 1]
+            return True
+        return False
+
+    def smoke_test(self, tgt):
+        """Modelin JSON biçimini ve hedef dili gerçekten üretebildiğini baştan doğrular."""
+        tn = LANG_NAMES.get(tgt, tgt)
+        system = (f"Translate subtitle lines to {tn}. Return exactly one translation per input line. "
+                  'Output JSON only: {"translations": ["...", "..."]}')
+        try:
+            res = parse_json(ollama_chat(self.url, self.model, system,
+                                         'Translate these 2 lines:\n["Where are you going?", "I will be back soon."]',
+                                         keep_alive="0", retries=2))
+        except Exception as e:
+            err(f"Model testi başarısız: {str(e)[:200]}")
+            return False
+        tr = res.get("translations") if isinstance(res, dict) else None
+        if isinstance(tr, list) and len(tr) == 2 and all(isinstance(x, str) and x.strip() for x in tr):
+            ok(f"Çeviri modeli hazır: {self.model}  (örnek: {tr[0]!r})")
+            return True
+        err("Model beklenen JSON biçiminde cevap vermedi; farklı bir model seç.")
+        return False
+
+    # -- film sözlüğü ------------------------------------------------------
+    def build_context(self, segs, src, tgt, path):
+        ctx = None
+        if path.exists():
+            try:
+                ctx = json.loads(path.read_text(encoding="utf-8"))
+                ok(f"Mevcut sözlük kullanılıyor: {path.name}")
+            except Exception:
+                ctx = None
+        if ctx is None:
+            info("Film analiz ediliyor (isimler, terimler, hitap şekli)...")
+            sn, tn = LANG_NAMES.get(src, src), LANG_NAMES.get(tgt, tgt)
+            user = (
+                f"Below is a sample of subtitle dialogue ({sn}). Prepare a translation guide into {tn}. "
+                "Return JSON with exactly these keys:\n"
+                '"synopsis": 2-3 sentences on setting, genre and tone;\n'
+                '"names": list of character and place names that must be spelled consistently;\n'
+                f'"terms": object mapping recurring special terms, titles, ranks or jargon to ONE fixed {tn} rendering;\n'
+                f'"register": "informal" or "formal" (how characters mostly address each other in {tn});\n\n'
+                f"Dialogue sample:\n{sample_text(segs)}"
+            )
+            res = None
+            try:
+                res = parse_json(ollama_chat(self.url, self.model,
+                                             "You analyze dialogue to prepare translations. Reply with JSON only.", user))
+            except Exception as e:
+                warn(f"Analiz başarısız: {str(e)[:200]}")
+            res = res if isinstance(res, dict) else {}
+            names = res.get("names") if isinstance(res.get("names"), list) else []
+            terms = res.get("terms") if isinstance(res.get("terms"), dict) else {}
+            ctx = {
+                "synopsis": str(res.get("synopsis", ""))[:600],
+                "register": "formal" if str(res.get("register", "")).lower() == "formal" else "informal",
+                "names": [str(n) for n in names][:60],
+                "terms": {str(k): str(v) for k, v in terms.items()},
+            }
+        gnames, gterms = load_global_glossary()
+        for n in gnames:
+            if n not in ctx["names"]:
+                ctx["names"].append(n)
+        ctx["terms"].update(gterms)
+        try:
+            path.write_text(json.dumps(ctx, ensure_ascii=False, indent=2), encoding="utf-8")
+        except Exception:
+            pass
+        return ctx
+
+    # -- çeviri ------------------------------------------------------------
+    def _system(self, src, tgt, ctx):
+        sn, tn = LANG_NAMES.get(src, src), LANG_NAMES.get(tgt, tgt)
+        terms = "\n".join(f"- {k} => {v}" for k, v in ctx["terms"].items()) or "(none)"
+        names = ", ".join(ctx["names"]) or "(none)"
+        extra = ""
+        if tgt == "tr":
+            extra = ("\n- Use natural, spoken Turkish. Address people consistently: "
+                     + ("'sen' (informal)" if ctx["register"] == "informal" else "'siz' (formal)")
+                     + " unless the scene clearly requires otherwise.")
+        return (
+            f"You are a professional subtitle translator. Translate movie dialogue from {sn} to {tn}.\n"
+            f"Story context: {ctx.get('synopsis') or '(unknown)'}\n"
+            f"Names (keep spelling unchanged unless glossary says otherwise): {names}\n"
+            f"Glossary (ALWAYS use exactly these translations):\n{terms}\n\n"
+            "Rules:\n"
+            "- Input is a JSON list of subtitle lines. Return exactly one translation per line, same order. "
+            "Never merge, split, skip or add lines.\n"
+            "- Keep it concise and natural like spoken dialogue; preserve tone, humor and profanity level.\n"
+            "- A line may be the middle of a sentence; use the context lines so wording stays consistent.\n"
+            "- Translate recurring terms the same way every time.\n"
+            f"- No explanations or notes.{extra}\n"
+            'Output JSON only: {"translations": ["...", "..."]}'
         )
 
-        detected_lang = info.language.upper()
-        print(f"Detected Language: {Fore.MAGENTA}{detected_lang}{Style.RESET_ALL} | Duration: {info.duration:.2f}s")
-
-        segment_count = 0
-        total_duration = info.duration
-        
-        with open(srt_path, "w", encoding="utf-8") as f:
-            with tqdm(total=total_duration, unit="s", desc="Progress", ncols=80, bar_format="{l_bar}{bar}| {n_fmt}/{total_fmt}") as pbar:
-                for i, segment in enumerate(segments, start=1):
-                    # --- CLEANER ---
-                    text = self.clean_text(segment.text)
-                    
-                    if not text:
-                        continue
-                        
-                    # --- SMART TRIMMER ---
-                    start_time = segment.start
-                    end_time = segment.end
-                    
-
-                    if segment.words:
-                        last_word_end = segment.words[-1].end
-
-                        if end_time - last_word_end > 0.5:
-                            end_time = last_word_end + 0.2
-
-                    start_fmt = self.format_timestamp(start_time)
-                    end_fmt = self.format_timestamp(end_time)
-                    
-                    f.write(f"{i}\n{start_fmt} --> {end_fmt}\n{text}\n\n")
-                    segment_count += 1
-                    
-                    # Progress Bar Update
-                    current_val = pbar.n
-                    target_val = end_time
-                    if target_val > total_duration: target_val = total_duration
-                    update_amount = target_val - current_val
-                    if update_amount > 0: pbar.update(update_amount)
-                
-                if pbar.n < total_duration: pbar.update(total_duration - pbar.n)
-        
-        return segment_count > 0
-
-    def burn_subtitles(self, video_path: Path, srt_path: Path, output_path: Path, font_size=24):
-        print(f"{Fore.YELLOW} Burning subtitles (Size: {font_size})...{Style.RESET_ALL}")
-        
-        video_str = str(video_path)
-        srt_str = str(srt_path).replace("\\", "/").replace(":", "\\:")
-        output_str = str(output_path)
-        
-        margin_v = 25
-        if font_size > 30: margin_v = 40 
-        
-        style = f"Fontname=Arial,Fontsize={font_size},PrimaryColour=&H00FFFFFF,OutlineColour=&H00000000,BorderStyle=1,Outline=1,Shadow=0,MarginV={margin_v}"
-
-        command = [
-            "ffmpeg", "-i", video_str,
-            "-vf", f"subtitles='{srt_str}':force_style='{style}'",
-            "-c:a", "copy", "-y", output_str
-        ]
-
+    def _call(self, system, segs, out, i, j, temp=0.0):
+        before = [{"src": segs[k]["text"], "tgt": out[k]}
+                  for k in range(max(0, i - CONTEXT_BEFORE), i) if out[k]]
+        after = [s["text"] for s in segs[j:j + CONTEXT_AFTER]]
+        lines = [s["text"] for s in segs[i:j]]
+        user = (
+            "Previous lines with their final translations (context only):\n"
+            f"{json.dumps(before, ensure_ascii=False)}\n"
+            "Upcoming lines (context only, do NOT translate):\n"
+            f"{json.dumps(after, ensure_ascii=False)}\n\n"
+            f"Translate these {len(lines)} lines:\n{json.dumps(lines, ensure_ascii=False)}"
+        )
         try:
-            result = subprocess.run(command, capture_output=True, text=True)
-            if result.returncode != 0:
-                print(f"{Fore.RED}FFmpeg Error:\n{result.stderr}{Style.RESET_ALL}")
-                return False
-            return True
-        except Exception as e:
-            print(f"{Fore.RED}Process Failed: {e}{Style.RESET_ALL}")
-            return False
+            raw = ollama_chat(self.url, self.model, system, user, temperature=temp)
+            self.conn_errors = 0
+        except (urllib.error.URLError, OSError, TimeoutError) as e:
+            self.conn_errors += 1
+            warn(f"Ollama bağlantı hatası ({self.conn_errors}/3): {str(e)[:120]}")
+            if self.conn_errors >= 3:
+                raise TranslationAbort(str(e))
+            return None
+        res = parse_json(raw)
+        tr = res.get("translations") if isinstance(res, dict) else None
+        if isinstance(tr, list) and len(tr) == len(lines) and all(isinstance(x, str) and x.strip() for x in tr):
+            return [" ".join(x.split()) for x in tr]
+        return None
 
+    def _range(self, system, segs, out, i, j):
+        res = self._call(system, segs, out, i, j)
+        if res is not None:
+            out[i:j] = res
+            return
+        if j - i > 1:
+            mid = (i + j) // 2
+            self._range(system, segs, out, i, mid)
+            self._range(system, segs, out, mid, j)
+            return
+        res = self._call(system, segs, out, i, j, temp=0.4)  # tek satır: farklı sıcaklıkla bir şans daha
+        if res is not None:
+            out[i] = res[0]
+        else:
+            out[i] = segs[i]["text"]  # son çare: kaynak metni koru, sonra kontrol turunda tekrar denenecek
+            self.failed_idx.add(i)
+
+    def translate(self, segs, src, tgt, ctx, cache_path):
+        system = self._system(src, tgt, ctx)
+        blob = "\n".join(s["text"] for s in segs) + tgt + self.model + json.dumps(ctx, sort_keys=True, ensure_ascii=False)
+        fp = hashlib.md5(blob.encode("utf-8")).hexdigest()
+        out = [None] * len(segs)
+        if cache_path.exists():
+            try:
+                d = json.loads(cache_path.read_text(encoding="utf-8"))
+                if d.get("fp") == fp and len(d.get("out", [])) == len(segs):
+                    out = d["out"]
+                    done = sum(1 for x in out if x is not None)
+                    ok(f"Önceki çeviri ilerlemesi bulundu: {done}/{len(segs)} satır, devam ediliyor.")
+            except Exception:
+                pass
+
+        def save():
+            tmp = cache_path.with_suffix(".tmp")
+            tmp.write_text(json.dumps({"fp": fp, "out": out}, ensure_ascii=False), encoding="utf-8")
+            os.replace(tmp, cache_path)
+
+        info(f"Çeviriliyor ({LANG_NAMES.get(src, src)} -> {LANG_NAMES.get(tgt, tgt)}, model: {self.model})...")
+        with tqdm(total=len(segs), unit="satır", desc="Çeviri", ncols=80,
+                  bar_format="{l_bar}{bar}| {n_fmt}/{total_fmt} [{elapsed}<{remaining}]") as pbar:
+            i = 0
+            while i < len(segs):
+                j = min(i + BATCH_SIZE, len(segs))
+                if all(x is not None for x in out[i:j]):
+                    pbar.update(j - i)
+                    i = j
+                    continue
+                try:
+                    self._range(system, segs, out, i, j)
+                except TranslationAbort:
+                    save()
+                    raise
+                save()
+                pbar.update(j - i)
+                i = j
+
+        # Kontrol turu: kaynakla birebir aynı kalan (çevrilmemiş görünen) satırları tekrar dene
+        suspects = {k for k, (s, t) in enumerate(zip(segs, out))
+                    if t and t.strip().lower() == s["text"].strip().lower()
+                    and len(s["text"]) > 12 and " " in s["text"].strip()}
+        suspects |= self.failed_idx
+        if suspects:
+            todo = sorted(suspects)[:200]
+            info(f"Kontrol turu: {len(todo)} şüpheli satır yeniden deneniyor...")
+            for k in todo:
+                try:
+                    res = self._call(system, segs, out, k, k + 1, temp=0.3)
+                except TranslationAbort:
+                    save()
+                    raise
+                if res and res[0].strip().lower() != segs[k]["text"].strip().lower():
+                    out[k] = res[0]
+                    self.failed_idx.discard(k)
+            save()
+        if self.failed_idx:
+            warn(f"{len(self.failed_idx)} satır çevrilemedi, kaynak metin bırakıldı.")
+        for s, t in zip(segs, out):
+            s["tr"] = t
+        self._consistency_report(segs, ctx)
+        return segs
+
+    @staticmethod
+    def _consistency_report(segs, ctx):
+        issues = []
+        for src_term, tgt_term in ctx["terms"].items():
+            a, b = src_term.lower(), tgt_term.lower()
+            for k, s in enumerate(segs):
+                if a in s["text"].lower() and b not in (s.get("tr") or "").lower():
+                    issues.append((k + 1, src_term, tgt_term))
+        if issues:
+            warn(f"Sözlükle uyuşmayan {len(issues)} olası satır (ilk 5):")
+            for k, a, b in issues[:5]:
+                print(f"  #{k}: '{a}' -> '{b}' bekleniyordu")
+
+
+# ---------------------------------------------------------------------------
+# Senkron raporu
+# ---------------------------------------------------------------------------
+def sync_report(final, speech):
+    """Altyazıların konuşmayla ne kadar örtüştüğünü ölçer (VAD konuşma bölgelerine göre)."""
+    if not final or not speech:
+        return "ölçülemedi"
+    sp = Speech(speech)
+    shown = sum(b - a for a, b, _ in final) or 1e-9
+    ov = sum(sp.overlap(a, b) for a, b, _ in final)
+    early = 0
+    for a, b, _ in final:
+        j = bisect.bisect_right([r[1] for r in sp.r], a)
+        if j < len(sp.r) and sp.r[j][0] - a > 1.0:
+            early += 1
+    longest = max(b - a for a, b, _ in final)
+    return (f"{len(final)} satır | konuşmayla örtüşme %{100 * ov / shown:.0f} | "
+            f">1 sn erken başlayan: {early} | en uzun gösterim: {longest:.1f} sn")
+
+
+# ---------------------------------------------------------------------------
+# Menü / ana akış
+# ---------------------------------------------------------------------------
 def list_videos():
-    if not INPUT_DIR.exists(): INPUT_DIR.mkdir(); return []
-    return [f for f in INPUT_DIR.iterdir() if f.suffix.lower() in VIDEO_EXTENSIONS]
+    INPUT_DIR.mkdir(exist_ok=True)
+    return sorted(f for f in INPUT_DIR.iterdir() if f.suffix.lower() in VIDEO_EXTENSIONS)
+
+
+def pick_model(use_gpu):
+    models = {"1": "large-v3", "2": "medium", "3": "small"}
+    default = "1" if use_gpu else "3"
+    print(f"{Fore.CYAN}WHISPER MODELİ:{Style.RESET_ALL} [1] large-v3 (en doğru) | [2] medium | [3] small (hızlı)")
+    c = ask(f"Model [Enter = {models[default]}]: ", default).lower()
+    return models.get(c, c if c in models.values() else models[default])
+
+
+def cleanup():
+    p = OUTPUT_DIR / "temp_audio.wav"
+    try:
+        if p.exists():
+            p.unlink()
+    except Exception:
+        pass
+
+
+def load_transcript(path):
+    """Önceki transkripti yükler; kelime zamanları yoksa (eski sürüm) None döner."""
+    try:
+        d = json.loads(path.read_text(encoding="utf-8"))
+    except Exception:
+        return None
+    segs = d.get("segments") or []
+    if d.get("version") != 2 or not segs or "words" not in segs[0]:
+        return None
+    return d
+
 
 def main():
-    if not OUTPUT_DIR.exists(): OUTPUT_DIR.mkdir()
-
+    OUTPUT_DIR.mkdir(exist_ok=True)
     videos = list_videos()
     if not videos:
-        print(f"{Fore.RED}No videos found in 'inputs' folder!{Style.RESET_ALL}"); return
+        err("'inputs' klasöründe video yok!")
+        return
 
-    # --- 1. VIDEO SELECTION ---
-    print(f"\n{Fore.CYAN}AVAILABLE VIDEOS:{Style.RESET_ALL}")
-    for idx, video in enumerate(videos, 1): print(f"{Fore.YELLOW}{idx}.{Style.RESET_ALL} {video.name}")
-    
+    # ------------------------- 1) TÜM SORULAR -------------------------
+    print(f"\n{Fore.CYAN}VİDEOLAR:{Style.RESET_ALL}")
+    for idx, v in enumerate(videos, 1):
+        print(f"{Fore.YELLOW}{idx}.{Style.RESET_ALL} {v.name}")
     try:
-        sel_input = input(f"Select video (1-{len(videos)}): ").strip()
-        sel = int(sel_input) - 1
-        selected_video = videos[sel]
+        video = videos[int(input(f"Video seç (1-{len(videos)}): ").strip()) - 1]
     except (ValueError, IndexError):
-        print("Invalid selection!"); return
+        err("Geçersiz seçim!")
+        return
+    meta = probe(video)
+    if meta["duration"] <= 0:
+        err("Video süresi okunamadı.")
+        return
+    print(f"Süre: {meta['duration'] / 3600:.2f} saat")
 
-    # --- 2. DEVICE SELECTION ---
+    stem = video.stem
+    seg_json = OUTPUT_DIR / f"{stem}.segments.json"
+    gloss_path = OUTPUT_DIR / f"{stem}.glossary.json"
+    data = None
+    if seg_json.exists():
+        old = load_transcript(seg_json)
+        if old is None:
+            warn("Önceki transkript eski sürümden (kelime zamanları yok); senkron için yeniden çıkarılacak.")
+        elif ask("Önceki transkript bulundu, yeniden kullanılsın mı? [E/h]: ", "e").lower() in ("e", "y", "evet"):
+            data = old
+
     print("-" * 30)
-    print(f"{Fore.CYAN}⚙️ DEVICE:{Style.RESET_ALL} [1] CPU (Default) | [2] GPU")
-    dev_choice = input("Select Device: ").strip()
-    
-    if dev_choice == "2":
-        device, compute_type = "cuda", "float16"
-    else:
-        device, compute_type = "cpu", "int8"
+    use_gpu, model_size, src, audio_n = False, "small", None, 0
+    if data is None:
+        gpu_n = cuda_count()
+        print(f"{Fore.CYAN}CİHAZ:{Style.RESET_ALL} [1] CPU | [2] GPU {'(CUDA bulundu)' if gpu_n else '(CUDA görünmüyor)'}")
+        use_gpu = ask("Cihaz: ", "2" if gpu_n else "1").lower() in ("2", "gpu", "cuda")
+        model_size = pick_model(use_gpu)
+        print("-" * 30)
+        src = ask("Kaynak dil (Enter = otomatik, örn. en): ").lower() or None
+        audio_n = choose_audio(meta["audios"], src)
+    tgt = ask("Hedef dil (Enter = tr, 'yok' = çeviri yapma): ", "tr").lower()
+    if tgt in ("yok", "none", "-", "no"):
+        tgt = None
 
-    # --- 3. MODEL SELECTION ---
-    model_choice = "small" 
-
-    # --- 4. FONT SIZE ---
+    # ------------------------- 2) ÖN KONTROLLER -------------------------
     print("-" * 30)
-    print(f"{Fore.CYAN} STYLE SETTINGS:{Style.RESET_ALL}")
-    print("Size Guide: 24 (Normal), 32 (Large/YouTube), 40 (Shorts/TikTok)")
-    font_input = input("Font Size [Default: 24]: ").strip()
-    try:
-        font_size = int(font_input) if font_input else 24
-    except ValueError:
-        font_size = 24
+    info("Ön kontroller yapılıyor...")
+    translator = None
+    if tgt:
+        translator = Translator()
+        if not (translator.check() and translator.smoke_test(tgt)):
+            if ask("Çeviri olmadan (sadece kaynak dil altyazısı) devam edilsin mi? [e/H]: ", "h").lower() not in ("e", "y"):
+                return
+            translator, tgt = None, None
 
-    # --- 5. LANGUAGE SETTINGS ---
-    print("-" * 30)
-    custom_mode = input("Customize language? [N/y]: ").strip().lower()
+    transcriber = None
+    if data is None:
+        while transcriber is None:
+            try:
+                transcriber = Transcriber(model_size, use_gpu, allow_cpu_fallback=False)
+            except RuntimeError as e:
+                err(f"GPU başlatılamadı: {str(e)[:300]}")
+                if not use_gpu:
+                    raise
+                if ask("CPU ile devam edilsin mi? (large-v3 CPU'da saatler sürer) [e/H]: ", "h").lower() not in ("e", "y"):
+                    return
+                use_gpu = False
+                model_size = pick_model(False)
 
-    if custom_mode == 'y':
-        source_lang = input("Source Lang (tr, en...): ").strip() or None
-        target_lang = input("Target Lang (tr, en...): ").strip()
-        
-        if target_lang == "en" and source_lang != "en":
-            task = "translate"
-            print(f"{Fore.GREEN}>> Mode: TRANSLATE.{Style.RESET_ALL}")
-        else:
-            task = "transcribe"
-            print(f"{Fore.GREEN}>> Mode: TRANSCRIBE.{Style.RESET_ALL}")
-    else:
-        source_lang = None
-        task = "transcribe"
-        print(f"{Fore.GREEN}>> Default Language Mode.{Style.RESET_ALL}")
-
-    # --- PROCESS START ---
+    ok("Ön kontroller tamam. İşlem başlıyor; bilgisayarın uykuya geçmesi engellendi.")
+    keep_awake(True)
+    t0 = time.time()
     audio_path = OUTPUT_DIR / "temp_audio.wav"
-    srt_path = OUTPUT_DIR / f"{selected_video.stem}.srt"
-    final_video_path = OUTPUT_DIR / f"{selected_video.stem}_subbed.mp4"
 
-    app = VideoAutoSubtitler(model_size=model_choice, device=device, compute_type=compute_type)
-
+    # ------------------------- 3) İŞLEM -------------------------
     try:
-        app.extract_audio(selected_video, audio_path)
-        
-        has_content = app.generate_srt(audio_path, srt_path, task=task, language=source_lang)
-        
-        if has_content:
-            success = app.burn_subtitles(selected_video, srt_path, final_video_path, font_size=font_size)
-            if success:
-                print(f"\n{Fore.GREEN}PROCESS COMPLETE!{Style.RESET_ALL}")
-                print(f"Output: {final_video_path}")
-                os.startfile(OUTPUT_DIR)
+        if data is None:
+            names = []
+            if gloss_path.exists():
+                try:
+                    names = json.loads(gloss_path.read_text(encoding="utf-8")).get("names", [])
+                except Exception:
+                    names = []
+            extract_audio(video, audio_path, audio_n, meta["audios"][audio_n]["ch"])
+            try:
+                data = transcriber.transcribe(audio_path, language=src, names=names)
+            except Exception as e:
+                if transcriber.device != "cuda":
+                    raise
+                warn(f"GPU hatası ({str(e)[:150]}); int8_float16 ile yeniden deneniyor...")
+                del transcriber
+                gc.collect()
+                transcriber = Transcriber(model_size, True, compute_type="int8_float16", allow_cpu_fallback=False)
+                data = transcriber.transcribe(audio_path, language=src, names=names)
+            del transcriber
+            transcriber = None
+            gc.collect()  # VRAM'i çeviri modeli için serbest bırak
+            seg_json.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
         else:
-            print(f"\n{Fore.RED} No speech detected.{Style.RESET_ALL}")
+            ok("Transkript dosyadan yüklendi.")
 
-        if audio_path.exists(): os.remove(audio_path)
+        src_lang = data["language"]
+        cues = words_to_cues(data["segments"], data.get("speech"))
+        if not cues:
+            err("Konuşma bulunamadı.")
+            return
 
+        src_srt = OUTPUT_DIR / f"{stem}.{src_lang}.srt"
+        final = write_srt(cues, src_srt)
+        ok(f"Kaynak altyazı: {src_srt.name}")
+        print("Senkron: " + sync_report(final, data.get("speech")))
+        result_srt = src_srt
+
+        if tgt and tgt != src_lang and translator:
+            try:
+                ctx = translator.build_context(cues, src_lang, tgt, gloss_path)
+                translator.translate(cues, src_lang, tgt, ctx, OUTPUT_DIR / f"{stem}.{tgt}.tr_cache.json")
+                tgt_srt = OUTPUT_DIR / f"{stem}.{tgt}.srt"
+                final = write_srt(cues, tgt_srt, key="tr")
+                ok(f"Çevrilmiş altyazı: {tgt_srt.name}")
+                print("Senkron: " + sync_report(final, data.get("speech")))
+                result_srt = tgt_srt
+                if len(translator.failed_idx) > MAX_FAIL_RATIO * len(cues):
+                    warn(f"{len(translator.failed_idx)}/{len(cues)} satır çevrilemedi (kaynak dilde kaldı). "
+                         "Programı tekrar çalıştırırsan sadece eksikler için kaldığı yerden devam eder.")
+            except TranslationAbort as e:
+                err(f"Ollama bağlantısı koptu: {str(e)[:150]}")
+                err("İlerleme kaydedildi. Ollama'yı açıp programı tekrar çalıştır; transkripti yeniden kullan (E), "
+                    "çeviri kaldığı satırdan devam eder.")
+
+        elapsed = (time.time() - t0) / 60
+        ok(f"\nİŞLEM TAMAMLANDI ({elapsed:.0f} dk)")
+        print(f"Altyazı dosyası: {result_srt}")
+        print("VLC'de: filmi aç -> Altyazı menüsü -> 'Altyazı Dosyası Ekle...' -> bu .srt dosyasını seç.")
+        if hasattr(os, "startfile"):
+            os.startfile(OUTPUT_DIR)
     except KeyboardInterrupt:
-        print("\nProcess cancelled.")
-        if audio_path.exists(): os.remove(audio_path)
+        print("\nİptal edildi.")
+    finally:
+        keep_awake(False)
+        cleanup()
+
+
+# ---------------------------------------------------------------------------
+# Kendi kendini test modu:  python main.py --test
+# ---------------------------------------------------------------------------
+def selftest():
+    import platform
+    from importlib import metadata
+
+    OUTPUT_DIR.mkdir(exist_ok=True)
+    INPUT_DIR.mkdir(exist_ok=True)
+    stem = "_selftest"
+    results, S = [], {}
+    clip_path = OUTPUT_DIR / f"{stem}.mkv"
+
+    def step(name, fn, needs=()):
+        t = time.time()
+        if any(k not in S for k in needs):
+            results.append((name, None, "önceki adım başarısız olduğu için atlandı", 0.0))
+            warn(f"[ATLANDI] {name}")
+            return False
+        try:
+            detail = fn() or ""
+            results.append((name, True, str(detail), time.time() - t))
+            ok(f"[ÇALIŞTI] {name}  {detail}")
+            return True
+        except (Exception, SystemExit) as e:
+            msg = (str(e) or e.__class__.__name__)[:400]
+            results.append((name, False, msg, time.time() - t))
+            err(f"[HATA] {name}: {msg}")
+            return False
+
+    def ver(p):
+        try:
+            return metadata.version(p)
+        except Exception:
+            return "yok"
+
+    def s_env():
+        return (f"Python {platform.python_version()} | faster-whisper {ver('faster-whisper')} | "
+                f"ctranslate2 {ver('ctranslate2')}")
+
+    def s_clip():
+        vids = list_videos()
+        if not vids:
+            raise RuntimeError("'inputs' klasöründe video yok")
+        v = min(vids, key=lambda p: p.stat().st_size)
+        meta = probe(v)
+        src = v
+        if meta["duration"] > 120:
+            r = subprocess.run(["ffmpeg", "-hide_banner", "-y", "-t", "90", "-i", str(v), "-map", "0:v:0",
+                                "-map", "0:a", "-c", "copy", "-sn", "-dn", str(clip_path)], capture_output=True, text=True)
+            if r.returncode != 0 or not clip_path.exists():
+                raise RuntimeError("Kısa kesit çıkarılamadı: " + r.stderr[-200:])
+            src, meta = clip_path, probe(clip_path)
+        S.update(video=src, meta=meta)
+        return f"{v.name} | {meta['duration']:.0f}s"
+
+    def s_gpu():
+        n = cuda_count()
+        if n < 1:
+            raise RuntimeError("ctranslate2 CUDA cihazı görmüyor")
+        S["gpu"] = True
+        return f"{n} cihaz"
+
+    def s_ollama():
+        tr = Translator()
+        if not (tr.check() and tr.smoke_test("tr")):
+            raise RuntimeError("Ollama veya model hazır değil")
+        S["translator"] = tr
+        return tr.model
+
+    def s_whisper():
+        if S.get("gpu"):
+            S["tr"] = Transcriber("large-v3", True, allow_cpu_fallback=False)
+            return "large-v3 / GPU"
+        S["tr"] = Transcriber("small", False)
+        return "small / CPU"
+
+    def s_audio():
+        ap = OUTPUT_DIR / "temp_audio.wav"
+        ch = S["meta"]["audios"][0]["ch"] if S["meta"]["audios"] else 2
+        extract_audio(S["video"], ap, 0, ch)
+        S["audio"] = ap
+        return f"{ap.stat().st_size / 1e6:.0f} MB"
+
+    def s_transcribe():
+        data = S["tr"].transcribe(S["audio"], language=None)
+        if not data["segments"]:
+            raise RuntimeError("Konuşma bulunamadı (test videosunda konuşma var mı?)")
+        S["data"] = data
+        del S["tr"]
+        gc.collect()
+        S["cues"] = words_to_cues(data["segments"], data["speech"])
+        final = write_srt(S["cues"], OUTPUT_DIR / f"{stem}.{data['language']}.srt")
+        return f"dil={data['language']} | " + sync_report(final, data["speech"])
+
+    def s_translate():
+        tr, cues = S["translator"], S["cues"]
+        for suf in (".glossary.json", ".tr.tr_cache.json"):
+            (OUTPUT_DIR / f"{stem}{suf}").unlink(missing_ok=True)
+        ctx = tr.build_context(cues, S["data"]["language"], "tr", OUTPUT_DIR / f"{stem}.glossary.json")
+        tr.translate(cues, S["data"]["language"], "tr", ctx, OUTPUT_DIR / f"{stem}.tr.tr_cache.json")
+        final = write_srt(cues, OUTPUT_DIR / f"{stem}.tr.srt", key="tr")
+        if tr.failed_idx:
+            raise RuntimeError(f"{len(tr.failed_idx)}/{len(cues)} satır çevrilemedi")
+        return f"{stem}.tr.srt | örnek: {cues[0]['tr'][:60]!r}"
+
+    print(f"\n{Fore.CYAN}=== SUB_AI KENDİ KENDİNİ TEST ==={Style.RESET_ALL}")
+    step("Ortam", s_env)
+    step("Test videosu", s_clip)
+    step("GPU (CUDA)", s_gpu)
+    step("Ollama modeli ve Türkçe çeviri testi", s_ollama)
+    step("Whisper yükleme", s_whisper)
+    step("Ses çıkarma", s_audio, needs=("video",))
+    step("Transkript ve senkron", s_transcribe, needs=("tr", "audio"))
+    step("Çeviri ve .srt", s_translate, needs=("translator", "cues"))
+
+    lines = ["==== SUB_AI TEST RAPORU ===="]
+    for name, state, detail, dt in results:
+        tag = "ÇALIŞTI" if state else ("ATLANDI" if state is None else "HATA")
+        lines.append(f"[{tag}] {name} ({dt:.0f}s): {detail}")
+    report = "\n".join(lines)
+    print("\n" + report)
+    try:
+        (OUTPUT_DIR / "selftest_rapor.txt").write_text(report, encoding="utf-8")
+    except Exception:
+        pass
+    try:
+        clip_path.unlink(missing_ok=True)
+    except Exception:
+        pass
+    cleanup()
+
 
 if __name__ == "__main__":
-    main()
+    if "--test" in sys.argv:
+        selftest()
+    else:
+        main()
