@@ -22,6 +22,7 @@ import bisect
 import hashlib
 import logging
 import subprocess
+import threading
 import urllib.request
 import urllib.error
 from pathlib import Path
@@ -46,10 +47,10 @@ MAX_FAIL_RATIO = 0.03    # bundan fazla satır çevrilemezse videoya gömme yap�
 
 # Altyazı biçimi
 MAX_LINE = 42
-MAX_CHARS = 84
-MAX_DUR = 7.0
+MAX_CHARS = 42         # tek satır: metin söylenmeden önce ekranda görünmesin (benchmark: en iyi senkron)
+MAX_DUR = 4.0
 MIN_DUR = 1.0
-PAUSE_SPLIT = 0.6      # bu kadar sessizlikte altyazı satırı kesilir
+PAUSE_SPLIT = 0.5      # bu kadar sessizlikte altyazı satırı kesilir
 READ_CPS = 17.0        # okuma hızı (karakter/sn)
 
 LANG_NAMES = {
@@ -134,6 +135,24 @@ def ask(prompt, default=""):
     return v or default
 
 
+# Proje klasöründeki ffmpeg/bin varsa PATH'e ekle (FFmpeg'i PATH'e kurmamış kullanıcılar için)
+_FF_BIN = BASE_DIR / "ffmpeg" / "bin"
+if _FF_BIN.is_dir():
+    os.environ["PATH"] = str(_FF_BIN) + os.pathsep + os.environ.get("PATH", "")
+
+
+class Cancelled(Exception):
+    """Kullanıcı işi iptal etti."""
+
+
+CANCEL = threading.Event()
+
+
+def check_cancel():
+    if CANCEL.is_set():
+        raise Cancelled("İşlem kullanıcı tarafından iptal edildi.")
+
+
 def keep_awake(on=True):
     """Uzun işlemde Windows'un uykuya geçmesini engeller."""
     if sys.platform != "win32":
@@ -151,14 +170,17 @@ def keep_awake(on=True):
 def probe(video_path):
     r = subprocess.run(
         ["ffprobe", "-v", "error", "-show_entries",
-         "stream=index,codec_type,codec_name,channels,width,height:stream_tags=language,title:format=duration",
+         "stream=index,codec_type,codec_name,channels,width,height,color_transfer,pix_fmt"
+         ":stream_disposition=attached_pic:stream_tags=language,title:format=duration",
          "-of", "json", str(video_path)],
         capture_output=True, text=True)
     if r.returncode != 0:
         err("ffprobe başarısız (FFmpeg kurulu ve PATH'te mi?):\n" + r.stderr[-500:])
         sys.exit(1)
     d = json.loads(r.stdout)
-    video = next((s for s in d.get("streams", []) if s.get("codec_type") == "video"), {})
+    vids = [s for s in d.get("streams", []) if s.get("codec_type") == "video"]
+    vn = next((k for k, s in enumerate(vids) if not (s.get("disposition") or {}).get("attached_pic")), 0)
+    video = vids[vn] if vids else {}
     audios = []
     for s in d.get("streams", []):
         if s.get("codec_type") == "audio":
@@ -172,7 +194,8 @@ def probe(video_path):
     except ValueError:
         duration = 0.0
     return {"duration": duration, "w": int(video.get("width") or 1920), "h": int(video.get("height") or 1080),
-            "has_video": bool(video), "audios": audios}
+            "has_video": bool(video), "vn": vn, "audios": audios,
+            "hdr": video.get("color_transfer") in ("smpte2084", "arib-std-b67")}
 
 
 def choose_audio(audios, src):
@@ -284,11 +307,38 @@ def _wtext(ws):
     return "".join(w[2] for w in ws).strip()
 
 
+SENT_END = ".?!…"
+CLAUSE_END = ",;:—"
+CONJ = {"and", "but", "or", "so", "because", "if", "when", "that", "which", "who", "then", "to", "while",
+        "ve", "ama", "fakat", "çünkü", "eğer", "ki", "veya", "yoksa"}
+
+
+def _best_split(ws):
+    """Uzun grubu nereden bölelim? Konuşmadaki duraklama + noktalama + bağlaç + denge puanı."""
+    n = len(ws)
+    if n < 2:
+        return 0
+    total = len(_wtext(ws)) or 1
+    best, best_score = n - 2, -1e9
+    for i in range(max(0, n // 3 - 1), n - 1):
+        left = _wtext(ws[:i + 1])
+        if len(left) > MAX_CHARS:
+            break
+        gap = ws[i + 1][0] - ws[i][1]
+        end = ws[i][2].rstrip()[-1:]
+        nxt = ws[i + 1][2].strip().lower().strip(",.!?;:")
+        score = 2.0 * gap + (1.0 if end in SENT_END else 0.6 if end in CLAUSE_END else 0.0) \
+            + (0.4 if nxt in CONJ else 0.0) - 0.8 * abs(len(left) / total - 0.5)
+        if score > best_score:
+            best, best_score = i, score
+    return best
+
+
 def words_to_cues(segments, speech=None):
     """Altyazı satırlarını kelime zaman damgalarından kurar.
 
-    Satır şu durumlarda kesilir: konuşmada >=0.6 sn duraklama, cümle sonu, 84 karakter veya 7 saniye sınırı.
-    Böylece altyazı konuşma başlamadan çıkmaz, konuşma bitince ekranda asılı kalmaz.
+    Satır şu durumlarda kesilir: konuşmada duraklama, cümle sonu, karakter/süre sınırı (sınırda en doğal
+    noktadan: duraklama, noktalama, bağlaç). Kısa satırlar = metin söylenmeden önce ekranda görünmez.
     """
     words = []
     for s in segments:
@@ -301,33 +351,35 @@ def words_to_cues(segments, speech=None):
         if cur:
             gap = w[0] - cur[-1][1]
             cur_t = _wtext(cur)
-            ends_sent = cur_t[-1:] in ".?!…"
-            if gap >= PAUSE_SPLIT or (ends_sent and (len(cur_t) >= 20 or gap >= 0.3)):
+            short = len(cur_t) < 8  # "Okay." "No." gibi çok kısa cümleler sonrakiyle birleşebilir
+            if gap >= PAUSE_SPLIT or (cur_t[-1:] in SENT_END and not (short and gap < 0.3)):
                 groups.append(cur)
                 cur = []
-            elif len(cur_t) + len(w[2]) > MAX_CHARS or w[1] - cur[0][0] > MAX_DUR:
-                k = max((i for i in range(len(cur)) if cur[i][2].rstrip()[-1:] in ",;:" and i >= len(cur) // 2),
-                        default=None)
-                if k is not None and k < len(cur) - 1:
-                    groups.append(cur[:k + 1])
-                    cur = cur[k + 1:]
-                else:
-                    groups.append(cur)
-                    cur = []
         cur.append(w)
+        while len(cur) > 1 and (len(_wtext(cur)) > MAX_CHARS or cur[-1][1] - cur[0][0] > MAX_DUR):
+            k = _best_split(cur)
+            groups.append(cur[:k + 1])
+            cur = cur[k + 1:]
     if cur:
         groups.append(cur)
 
-    # Tek başına kalan 1-2 kelimelik yarım parçaları ("Why do") hemen ardından gelen satıra ekle
+    # 1-2 kelimelik yarım parçaları ("Why do", yanlış zamanlanmış tek "I") sonraki satıra ekle
     merged, i = [], 0
     while i < len(groups):
         g = groups[i]
-        if (i + 1 < len(groups) and len(g) <= 2 and _wtext(g)[-1:] not in ".?!…"
-                and groups[i + 1][0][0] - g[-1][1] <= 1.5
-                and len(_wtext(g)) + len(_wtext(groups[i + 1])) <= MAX_CHARS + 10):
-            groups[i + 1] = g + groups[i + 1]
-        else:
-            merged.append(g)
+        if i + 1 < len(groups) and len(g) <= 2 and _wtext(g)[-1:] not in SENT_END \
+                and len(_wtext(g)) + len(_wtext(groups[i + 1])) <= MAX_CHARS + 10:
+            gap = groups[i + 1][0][0] - g[-1][1]
+            if gap <= 1.5:
+                groups[i + 1] = g + groups[i + 1]
+                i += 1
+                continue
+            if gap <= 4.0:  # büyük ihtimalle yanlış zaman damgası: sonraki satırın zamanını kullan
+                s0 = groups[i + 1][0][0]
+                groups[i + 1] = [(s0, s0, x[2]) for x in g] + groups[i + 1]
+                i += 1
+                continue
+        merged.append(g)
         i += 1
 
     sp = Speech(speech) if speech else None
@@ -351,12 +403,20 @@ def finalize_cues(items):
     out = []
     for i, (a, b, t) in enumerate(items):
         e = max(b + 0.2, a + max(MIN_DUR, len(t) / READ_CPS))
-        e = min(e, b + 1.5)
+        e = max(min(e, b + 1.5), a + 0.5)
         if i + 1 < len(items):
-            e = min(e, items[i + 1][0] - 0.05)
-        e = max(e, a + 0.5)
-        out.append((a, e, t))
-    return out
+            e = min(e, items[i + 1][0] - 0.05)  # asla bir sonrakiyle çakışmasın
+        out.append((a, max(e, a + 0.1), t))
+    # Okunamayacak kadar kısa kalan satırları (<0.6 sn) komşusuyla birleştir
+    merged = []
+    for a, e, t in out:
+        if merged and (e - a < 0.6 or merged[-1][1] - merged[-1][0] < 0.6) and a - merged[-1][1] <= 0.3 \
+                and len(merged[-1][2]) + len(t) <= 2 * MAX_LINE + 10:
+            pa, _, pt = merged[-1]
+            merged[-1] = (pa, e, pt + " " + t)
+        else:
+            merged.append((a, e, t))
+    return merged
 
 
 def write_srt(cues, path, key="text"):
@@ -403,9 +463,10 @@ def dedupe(segs):
 # ---------------------------------------------------------------------------
 # Ses çıkarma
 # ---------------------------------------------------------------------------
-def extract_audio(video_path, audio_path, audio_n, channels):
+def extract_audio(video_path, audio_path, audio_n, channels, limit=None):
     info("Ses çıkarılıyor...")
-    base = ["ffmpeg", "-hide_banner", "-i", str(video_path), "-map", f"0:a:{audio_n}", "-vn"]
+    base = ["ffmpeg", "-hide_banner"] + (["-t", str(limit)] if limit else []) + \
+           ["-i", str(video_path), "-map", f"0:a:{audio_n}", "-vn"]
     tail = ["-ac", "1", "-ar", "16000", str(audio_path), "-y"]
     if channels >= 6:
         # 5.1/7.1: diyalog ağırlıklı olarak center (FC) kanalındadır
@@ -433,8 +494,15 @@ def cuda_count():
 
 
 class Transcriber:
-    def __init__(self, model_size, use_gpu, compute_type="float16", allow_cpu_fallback=False):
-        self.model, self.device, self.model_size = None, "cpu", model_size
+    """Whisper sarmalayıcı.
+
+    compute_type: GPU'da float16 (en doğru) veya int8_float16 (~yarı VRAM); CPU'da int8.
+    batch_size > 0: faster-whisper'ın BatchedInferencePipeline'ı (aynı modelle birkaç kat hızlı).
+    """
+
+    def __init__(self, model_size, use_gpu, compute_type="float16", allow_cpu_fallback=False, batch_size=0):
+        self.model, self.device, self.model_size, self.pipe = None, "cpu", model_size, None
+        self.batch_size = int(batch_size or 0)
         if use_gpu:
             print(f"{Fore.CYAN}Model yükleniyor ({model_size}, {compute_type}) - GPU...{Style.RESET_ALL}")
             try:
@@ -446,10 +514,14 @@ class Transcriber:
                     raise RuntimeError(str(e))
                 err(f"GPU başlatılamadı: {str(e)[:300]}")
         if self.model is None:
-            print(f"{Fore.CYAN}Model yükleniyor ({model_size}) - CPU...{Style.RESET_ALL}")
+            print(f"{Fore.CYAN}Model yükleniyor ({model_size}, int8) - CPU...{Style.RESET_ALL}")
             self.model = WhisperModel(model_size, device="cpu", compute_type="int8",
                                       cpu_threads=min(os.cpu_count() or 4, 16))
-        ok(f"Whisper hazır: {self.device.upper()}")
+        if self.batch_size > 0:
+            from faster_whisper import BatchedInferencePipeline
+            self.pipe = BatchedInferencePipeline(model=self.model)
+        mode = f", batch={self.batch_size}" if self.pipe else ""
+        ok(f"Whisper hazır: {model_size} / {self.device.upper()}{mode}")
 
     @staticmethod
     def _warmup(m):
@@ -480,8 +552,10 @@ class Transcriber:
 
         prompt = ("Names and terms: " + ", ".join(names[:40]) + ".") if names else None
         print(f"{Fore.YELLOW}Transkript çıkarılıyor... (dil: {language or 'otomatik'}){Style.RESET_ALL}")
-        segments, inf = self.model.transcribe(
+        extra = {"batch_size": self.batch_size} if self.pipe else {}
+        segments, inf = (self.pipe or self.model).transcribe(
             audio,
+            **extra,
             beam_size=5,
             task="transcribe",
             language=language,
@@ -497,6 +571,7 @@ class Transcriber:
         with tqdm(total=inf.duration, unit="s", desc="Transkript", ncols=80,
                   bar_format="{l_bar}{bar}| {n_fmt}/{total_fmt} [{elapsed}<{remaining}]") as pbar:
             for seg in segments:
+                check_cancel()
                 text = seg.text.strip()
                 if text and not HALLUCINATION_RE.search(text):
                     words = [[round(w.start, 3), round(w.end, 3), w.word] for w in (seg.words or [])]
@@ -583,6 +658,54 @@ def sample_text(segs, limit=12000, chunks=20):
     size = limit // chunks
     step = (len(full) - size) / (chunks - 1)
     return " [...] ".join(full[int(i * step): int(i * step) + size] for i in range(chunks))
+
+
+def group_sentences(cues, max_cues=4, max_chars=220, max_gap=1.5):
+    """Ardışık altyazı satırlarını cümle birimlerine toplar (indeks listeleri)."""
+    units, cur = [], []
+    for i, c in enumerate(cues):
+        if cur:
+            prev = cues[cur[-1]]
+            size = sum(len(cues[j]["text"]) for j in cur) + len(c["text"])
+            if (prev["text"].rstrip()[-1:] in SENT_END or c["start"] - prev["end"] > max_gap
+                    or len(cur) >= max_cues or size > max_chars):
+                units.append(cur)
+                cur = []
+        cur.append(i)
+    if cur:
+        units.append(cur)
+    return units
+
+
+def split_by_ratio(text, weights):
+    """Çevrilmiş cümleyi, orijinal satırların uzunluk oranına göre kelime sınırlarından parçalar."""
+    k = len(weights)
+    words = text.split()
+    if k == 1:
+        return [text.strip()]
+    if len(words) <= k:
+        return words + [""] * (k - len(words))
+    ends, pos = [], 0
+    for w in words:
+        pos += len(w) + 1
+        ends.append(pos - 1)
+    total, acc, prev, cuts = sum(weights) or 1, 0, 0, []
+    for b in range(k - 1):
+        acc += weights[b]
+        target = ends[-1] * acc / total
+        best, best_score = prev, 1e9
+        for wi in range(prev, len(words) - (k - 1 - b)):
+            score = abs(ends[wi] - target) - (6 if words[wi][-1:] in ",;:.!?…" else 0)
+            if score < best_score:
+                best, best_score = wi, score
+        cuts.append(best)
+        prev = best + 1
+    parts, start = [], 0
+    for c in cuts:
+        parts.append(" ".join(words[start:c + 1]))
+        start = c + 1
+    parts.append(" ".join(words[start:]))
+    return parts
 
 
 class Translator:
@@ -748,7 +871,22 @@ class Translator:
             out[i] = segs[i]["text"]  # son çare: kaynak metni koru, sonra kontrol turunda tekrar denenecek
             self.failed_idx.add(i)
 
-    def translate(self, segs, src, tgt, ctx, cache_path):
+    def translate(self, cues, src, tgt, ctx, cache_path):
+        """Cümle bazlı çeviri: kısa altyazı satırları cümle olarak birleştirilip çevrilir,
+        çeviri aynı satırlara (aynı zamanlara) orijinal uzunluk oranıyla geri dağıtılır.
+        Böylece senkron korunur, Türkçe cümle parçalanmaz (fiil sonda kalır)."""
+        units = group_sentences(cues)
+        useg = [{"text": " ".join(cues[i]["text"] for i in u)} for u in units]
+        self._translate_units(useg, src, tgt, ctx, cache_path)
+        for u, us in zip(units, useg):
+            parts = split_by_ratio(us.get("tr") or "", [len(cues[i]["text"]) for i in u])
+            for i, part in zip(u, parts):
+                cues[i]["tr"] = part
+        self.n_units = len(units)
+        self._consistency_report(useg, ctx)  # cümle düzeyinde: terim komşu satıra kaysa da doğru
+        return cues
+
+    def _translate_units(self, segs, src, tgt, ctx, cache_path):
         system = self._system(src, tgt, ctx)
         blob = "\n".join(s["text"] for s in segs) + tgt + self.model + json.dumps(ctx, sort_keys=True, ensure_ascii=False)
         fp = hashlib.md5(blob.encode("utf-8")).hexdigest()
@@ -773,6 +911,7 @@ class Translator:
                   bar_format="{l_bar}{bar}| {n_fmt}/{total_fmt} [{elapsed}<{remaining}]") as pbar:
             i = 0
             while i < len(segs):
+                check_cancel()
                 j = min(i + BATCH_SIZE, len(segs))
                 if all(x is not None for x in out[i:j]):
                     pbar.update(j - i)
@@ -809,7 +948,6 @@ class Translator:
             warn(f"{len(self.failed_idx)} satır çevrilemedi, kaynak metin bırakıldı.")
         for s, t in zip(segs, out):
             s["tr"] = t
-        self._consistency_report(segs, ctx)
         return segs
 
     @staticmethod
@@ -824,6 +962,188 @@ class Translator:
             warn(f"Sözlükle uyuşmayan {len(issues)} olası satır (ilk 5):")
             for k, a, b in issues[:5]:
                 print(f"  #{k}: '{a}' -> '{b}' bekleniyordu")
+
+
+# ---------------------------------------------------------------------------
+# Videoya gömme (isteğe bağlı)
+# ---------------------------------------------------------------------------
+VENC = {
+    "nvenc": ["-c:v", "h264_nvenc", "-preset", "p5", "-rc", "vbr", "-cq", "21", "-b:v", "0", "-profile:v", "high"],
+    "x264": ["-c:v", "libx264", "-crf", "18", "-preset", "veryfast", "-profile:v", "high"],
+}
+AENC = {"copy": ["-c:a", "copy"], "aac": ["-c:a", "aac", "-b:a", "256k"]}
+ASS_NAME = "_burn.ass"
+# HDR (PQ/HLG) -> SDR: yapılmazsa gömülü videoda renkler soluk/gri görünür
+TONEMAP = ("zscale=t=linear:npl=100,format=gbrpf32le,zscale=p=bt709,tonemap=tonemap=hable:desat=0,"
+           "zscale=t=bt709:m=bt709:r=tv,")
+
+
+def ass_ts(t):
+    cs = int(round(max(0.0, t) * 100))
+    h, cs = divmod(cs, 360000)
+    m, cs = divmod(cs, 6000)
+    s, cs = divmod(cs, 100)
+    return f"{h}:{m:02}:{s:02}.{cs:02}"
+
+
+def write_ass(final, path, w, h, scale=1.0):
+    """final: write_srt'nin döndürdüğü (başlangıç, bitiş, metin) listesi. Yazı boyutu görüntü yüksekliğine göre."""
+    fs = max(14, round(h * 0.046 * scale))
+    outline = max(1, round(fs / 18))
+    shadow = max(0, round(fs / 30))
+    mv = round(h * 0.05)
+    ml = round(w * 0.06)
+    head = (
+        "[Script Info]\nScriptType: v4.00+\n"
+        f"PlayResX: {w}\nPlayResY: {h}\nWrapStyle: 2\nScaledBorderAndShadow: yes\n\n"
+        "[V4+ Styles]\n"
+        "Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, "
+        "Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, "
+        "MarginL, MarginR, MarginV, Encoding\n"
+        f"Style: Default,Arial,{fs},&H00FFFFFF,&H000000FF,&H00000000,&H64000000,0,0,0,0,100,100,0,0,1,"
+        f"{outline},{shadow},2,{ml},{ml},{mv},1\n\n"
+        "[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n"
+    )
+    with open(path, "w", encoding="utf-8") as f:
+        f.write(head)
+        for a, b, t in final:
+            txt = wrap_lines(t).replace("{", "(").replace("}", ")").replace("\n", "\\N")
+            f.write(f"Dialogue: 0,{ass_ts(a)},{ass_ts(b)},Default,,0,0,0,,{txt}\n")
+
+
+def burn_cmd(video, out, meta, audio_n, venc, amode, tonemap=False, limit=None):
+    vf = (TONEMAP if tonemap else "") + f"ass={ASS_NAME},format=yuv420p"
+    cmd = ["ffmpeg", "-hide_banner", "-y"]
+    if limit:
+        cmd += ["-t", str(limit)]
+    cmd += ["-i", str(video), "-map", f"0:v:{meta.get('vn', 0)}"]
+    if meta.get("audios"):
+        cmd += ["-map", f"0:a:{audio_n}"]
+    cmd += ["-vf", vf, *VENC[venc]]
+    if meta.get("audios"):
+        cmd += AENC[amode]
+    cmd += ["-sn", "-dn", "-map_chapters", "-1", "-movflags", "+faststart", str(out)]
+    return cmd
+
+
+def run_ffmpeg(cmd, duration=None, desc="Gömme"):
+    """ffmpeg'i ilerleme çubuğuyla çalıştırır (iptal edilebilir). (returncode, hata_özeti) döndürür."""
+    full = [cmd[0], "-progress", "pipe:1", "-nostats"] + cmd[1:]
+    log = OUTPUT_DIR / "_ffmpeg.log"
+    cancelled = False
+    with open(log, "w", encoding="utf-8", errors="replace") as lf:
+        p = subprocess.Popen(full, stdout=subprocess.PIPE, stderr=lf, text=True, cwd=str(OUTPUT_DIR))
+        pbar = tqdm(total=duration, unit="s", desc=desc, ncols=80,
+                    bar_format="{l_bar}{bar}| {n_fmt}/{total_fmt} [{elapsed}<{remaining}]") if duration else None
+        for line in p.stdout:
+            if CANCEL.is_set():
+                p.kill()
+                cancelled = True
+                break
+            if pbar and (line.startswith("out_time_us=") or line.startswith("out_time_ms=")):
+                try:
+                    cur = int(line.split("=", 1)[1]) / 1_000_000
+                except ValueError:
+                    continue
+                step = min(cur, duration) - pbar.n
+                if step > 0:
+                    pbar.update(step)
+        p.wait()
+        if pbar:
+            if p.returncode == 0 and pbar.n < duration:
+                pbar.update(duration - pbar.n)
+            pbar.close()
+    if cancelled:
+        raise Cancelled("İşlem kullanıcı tarafından iptal edildi.")
+    try:
+        tail = log.read_text(encoding="utf-8", errors="replace")[-1200:]
+    except Exception:
+        tail = ""
+    return p.returncode, tail
+
+
+def nvenc_works():
+    try:
+        r = subprocess.run(["ffmpeg", "-hide_banner", "-f", "lavfi", "-i", "color=c=black:s=320x240:d=0.5",
+                            "-c:v", "h264_nvenc", "-f", "null", "-"], capture_output=True, text=True)
+        return r.returncode == 0
+    except Exception:
+        return False
+
+
+def render_check(w, h):
+    """Gerçek fontla bir kare üretip yazının gerçekten çizildiğini doğrular (font/libass sorunlarını yakalar)."""
+    write_ass([(0.0, 1.0, "Test: ğüşıöç ĞÜŞİÖÇ")], OUTPUT_DIR / ASS_NAME, w, h)
+    cmd = ["ffmpeg", "-hide_banner", "-f", "lavfi", "-i", f"color=c=black:s={w}x{h}:d=1:r=10",
+           "-vf", f"ass={ASS_NAME}", "-frames:v", "1", "-pix_fmt", "gray", "-f", "rawvideo", "-"]
+    r = subprocess.run(cmd, capture_output=True, cwd=str(OUTPUT_DIR))
+    if r.returncode != 0:
+        err("ASS filtresi çalışmadı:\n" + r.stderr.decode("utf-8", "replace")[-600:])
+        return False
+    if sum(1 for b in r.stdout if b > 200) < 100:
+        err("Altyazı karede görünmüyor (font/libass sorunu olabilir).")
+        return False
+    return True
+
+
+def find_burn_settings(video, meta, use_gpu, audio_n):
+    """Videonun ilk 4 saniyesinde gömmeyi dener; çalışan (encoder, ses modu, tonemap) üçlüsünü döndürür."""
+    if not render_check(meta["w"], meta["h"]):
+        return None
+    test = OUTPUT_DIR / "_preflight.mp4"
+    tonemaps = [True, False] if meta.get("hdr") else [False]
+    encoders = (["nvenc"] if use_gpu and nvenc_works() else []) + ["x264"]
+    for tm in tonemaps:
+        for venc in encoders:
+            for amode in ("copy", "aac"):
+                check_cancel()
+                rc, tail = run_ffmpeg(burn_cmd(video, test, meta, audio_n, venc, amode, tonemap=tm, limit=4))
+                try:
+                    test.unlink(missing_ok=True)
+                except OSError:
+                    pass
+                if rc == 0:
+                    if meta.get("hdr") and not tm:
+                        warn("HDR video: renk dönüşümü (tonemap) bu FFmpeg'de çalışmadı, renkler soluk görünebilir.")
+                    ok(f"Gömme testi başarılı: video={venc}, ses={'kopya' if amode == 'copy' else 'AAC'}"
+                       + (", HDR->SDR" if tm else ""))
+                    return venc, amode, tm
+                last = (tail.strip().splitlines() or [""])[-1]
+                warn(f"Gömme testi başarısız ({venc}/{amode}{'/tonemap' if tm else ''}): {last[:150]}")
+    return None
+
+
+def burn_subtitles(video, out, meta, audio_n, settings, final, scale=1.0):
+    """final: write_srt'nin döndürdüğü liste. Başarıda True."""
+    info("Altyazı videoya gömülüyor (uzun sürebilir)...")
+    write_ass(final, OUTPUT_DIR / ASS_NAME, meta["w"], meta["h"], scale)
+    venc, amode, tm = settings
+    attempts = [(venc, amode)] + ([("x264", "aac")] if (venc, amode) != ("x264", "aac") else [])
+    try:
+        for v, a in attempts:
+            rc, tail = run_ffmpeg(burn_cmd(video, out, meta, audio_n, v, a, tonemap=tm), meta["duration"])
+            if rc == 0:
+                return verify_output(out, meta)
+            warn(f"Gömme başarısız ({v}/{a}), diğer ayar deneniyor...\n{tail[-300:]}")
+        return False
+    finally:
+        try:
+            (OUTPUT_DIR / ASS_NAME).unlink(missing_ok=True)
+        except OSError:
+            pass
+
+
+def verify_output(out, src_meta):
+    if not out.exists() or out.stat().st_size < 100_000:
+        err("Çıktı dosyası eksik veya çok küçük!")
+        return False
+    m = probe(out)
+    good = m["has_video"] and (m["audios"] or not src_meta["audios"]) and abs(m["duration"] - src_meta["duration"]) < 5
+    if good:
+        ok(f"Video doğrulandı: süre {m['duration']:.0f}s, boyut {out.stat().st_size / 1_048_576:.0f} MB")
+    else:
+        err(f"Video doğrulaması başarısız: süre {m['duration']:.0f}s / kaynak {src_meta['duration']:.0f}s")
+    return bool(good)
 
 
 # ---------------------------------------------------------------------------
@@ -854,12 +1174,18 @@ def list_videos():
     return sorted(f for f in INPUT_DIR.iterdir() if f.suffix.lower() in VIDEO_EXTENSIONS)
 
 
+WHISPER_MODELS = {"1": "large-v3-turbo", "2": "large-v3", "3": "medium", "4": "small"}
+# Benchmark sonucu: turbo + int8 + batched -> large-v3'e göre ~1/3 VRAM, ~4x hız, daha iyi senkron, WER +1 puan
+WHISPER_COMPUTE_GPU = "int8_float16"
+WHISPER_BATCH = 8
+
+
 def pick_model(use_gpu):
-    models = {"1": "large-v3", "2": "medium", "3": "small"}
-    default = "1" if use_gpu else "3"
-    print(f"{Fore.CYAN}WHISPER MODELİ:{Style.RESET_ALL} [1] large-v3 (en doğru) | [2] medium | [3] small (hızlı)")
-    c = ask(f"Model [Enter = {models[default]}]: ", default).lower()
-    return models.get(c, c if c in models.values() else models[default])
+    default = "1"
+    print(f"{Fore.CYAN}WHISPER MODELİ:{Style.RESET_ALL} [1] large-v3-turbo (önerilen: hızlı, hafif) "
+          "| [2] large-v3 (en doğru, daha ağır) | [3] medium | [4] small")
+    c = ask(f"Model [Enter = {WHISPER_MODELS[default]}]: ", default).lower()
+    return WHISPER_MODELS.get(c, c if c in WHISPER_MODELS.values() else WHISPER_MODELS[default])
 
 
 def cleanup():
@@ -929,6 +1255,10 @@ def main():
     tgt = ask("Hedef dil (Enter = tr, 'yok' = çeviri yapma): ", "tr").lower()
     if tgt in ("yok", "none", "-", "no"):
         tgt = None
+    burn = ask("Altyazı videoya da gömülsün mü? (ayrı bir video dosyası üretir, uzun sürer) [e/H]: ", "h").lower() \
+        in ("e", "y", "evet")
+    if burn and data is not None:
+        audio_n = choose_audio(meta["audios"], data.get("language"))
 
     # ------------------------- 2) ÖN KONTROLLER -------------------------
     print("-" * 30)
@@ -945,7 +1275,8 @@ def main():
     if data is None:
         while transcriber is None:
             try:
-                transcriber = Transcriber(model_size, use_gpu, allow_cpu_fallback=False)
+                transcriber = Transcriber(model_size, use_gpu, compute_type=WHISPER_COMPUTE_GPU,
+                                          allow_cpu_fallback=False, batch_size=WHISPER_BATCH)
             except RuntimeError as e:
                 err(f"GPU başlatılamadı: {str(e)[:300]}")
                 if not use_gpu:
@@ -954,6 +1285,13 @@ def main():
                     return
                 use_gpu = False
                 model_size = pick_model(False)
+
+    burn_settings = None
+    if burn:
+        burn_settings = find_burn_settings(video, meta, cuda_count() > 0, audio_n)
+        if burn_settings is None:
+            warn("Gömme testi başarısız; sadece .srt üretilecek.")
+            burn = False
 
     ok("Ön kontroller tamam. İşlem başlıyor; bilgisayarın uykuya geçmesi engellendi.")
     keep_awake(True)
@@ -978,7 +1316,7 @@ def main():
                 warn(f"GPU hatası ({str(e)[:150]}); int8_float16 ile yeniden deneniyor...")
                 del transcriber
                 gc.collect()
-                transcriber = Transcriber(model_size, True, compute_type="int8_float16", allow_cpu_fallback=False)
+                transcriber = Transcriber(model_size, True, compute_type="int8_float16", allow_cpu_fallback=False)  # batchsiz yedek
                 data = transcriber.transcribe(audio_path, language=src, names=names)
             del transcriber
             transcriber = None
@@ -1016,13 +1354,20 @@ def main():
                 err("İlerleme kaydedildi. Ollama'yı açıp programı tekrar çalıştır; transkripti yeniden kullan (E), "
                     "çeviri kaldığı satırdan devam eder.")
 
+        if burn:
+            out_video = OUTPUT_DIR / f"{stem}_subbed.mp4"
+            if burn_subtitles(video, out_video, meta, audio_n, burn_settings, final):
+                ok(f"Altyazılı video: {out_video}")
+            else:
+                err("Gömme başarısız oldu; .srt dosyası hazır.")
+
         elapsed = (time.time() - t0) / 60
         ok(f"\nİŞLEM TAMAMLANDI ({elapsed:.0f} dk)")
         print(f"Altyazı dosyası: {result_srt}")
         print("VLC'de: filmi aç -> Altyazı menüsü -> 'Altyazı Dosyası Ekle...' -> bu .srt dosyasını seç.")
         if hasattr(os, "startfile"):
             os.startfile(OUTPUT_DIR)
-    except KeyboardInterrupt:
+    except (KeyboardInterrupt, Cancelled):
         print("\nİptal edildi.")
     finally:
         keep_awake(False)
@@ -1101,10 +1446,11 @@ def selftest():
 
     def s_whisper():
         if S.get("gpu"):
-            S["tr"] = Transcriber("large-v3", True, allow_cpu_fallback=False)
-            return "large-v3 / GPU"
-        S["tr"] = Transcriber("small", False)
-        return "small / CPU"
+            S["tr"] = Transcriber("large-v3-turbo", True, compute_type=WHISPER_COMPUTE_GPU,
+                                  allow_cpu_fallback=False, batch_size=WHISPER_BATCH)
+            return "large-v3-turbo / GPU"
+        S["tr"] = Transcriber("large-v3-turbo", False, batch_size=WHISPER_BATCH)
+        return "large-v3-turbo / CPU"
 
     def s_audio():
         ap = OUTPUT_DIR / "temp_audio.wav"

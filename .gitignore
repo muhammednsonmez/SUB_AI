@@ -23,3 +23,6 @@ outputs/*
 Thumbs.db
 # Local backups
 *_backup.py
+
+# Benchmark data
+bench/
