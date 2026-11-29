@@ -29,3 +29,6 @@ bench/
 
 # Local app settings
 settings.json
+
+# Local test scripts
+turkce_test.bat

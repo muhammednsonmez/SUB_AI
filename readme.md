@@ -10,22 +10,24 @@ Generate **well-timed `.srt` subtitles** for movies and series that have none, a
 
 - **Subtitles that don't jump ahead.** Lines are built from word-level timestamps, split at pauses, sentence ends and natural break points, and snapped to detected speech. Text rarely shows up before it's spoken and doesn't linger in silence.
 - **Consistent translation.** Whole sentences are translated (not line fragments), with surrounding context and a per-film glossary (names, terms, formal/informal address). Timing is never changed by translation.
-- **Light enough for normal PCs.** `large-v3-turbo` + int8 + batched inference by default: ~1.5 GB VRAM on GPU, also usable on CPU-only machines. The translation model is picked for your hardware.
+- **Runs on normal PCs.** `large-v3` with int8 by default (~2.4 GB VRAM, a 3-hour movie in about 10–12 minutes on an RTX 3080); without a GPU it uses lighter settings on the CPU. The translation model is picked for your hardware.
 - **Built for long movies.** Everything is checked before the long work starts (GPU, Ollama, burn-in), progress is saved and resumes after an interruption, sleep is prevented, and you can cancel at any time.
-- **Easy app.** Browser UI (English/Turkish) with progress, log, cancel and download. Optional burn-in with automatic HDR→SDR tone-mapping. A command line and a self-test are included too.
+- **Easy app.** A local page in your browser (English/Turkish): a live preview shows each new subtitle line as it is created, plus a timeline of speech and subtitles, progress, cancel and download. Optional burn-in with automatic HDR→SDR tone-mapping. A command line and a self-test are included too.
 
 ## Benchmark (summary)
 
 Measured against official subtitles on short clips (≈2.5 min of audio, RTX 3080). Small sample: treat as a direction, not a final verdict. Run your own with `benchmark.py`.
 
-**Speech recognition** (average of 2 clips)
+**Speech recognition** (English: average of 2 clips vs. official subtitles; Turkish: 14-min commentary video vs. large-v3 fp16)
 
-| Setting | WER % ↓ | Sync: within ±0.5 s ↑ | Speed | Memory |
-|---|---|---|---|---|
-| large-v3 fp16 | 10.4 | 70 % | 22× real time | 4.3 GB VRAM |
-| large-v3 int8 | 10.0 | 71 % | 24× | 2.4 GB VRAM |
-| **large-v3-turbo int8 batched (default)** | 11.5 | **84 %** | **82×** | **1.5 GB VRAM** |
-| large-v3-turbo int8 batched, CPU | 11.5 | 84 % | 7× | 2.1 GB RAM |
+| Setting | English WER % ↓ | Turkish | Sync within ±0.5 s ↑ | Speed (GPU) | Memory |
+|---|---|---|---|---|---|
+| **large-v3 int8 (default with a GPU)** | **10.0** | ≈ fp16 (3.8 % different) | 71–76 % | 15–24× real time | 2.4 GB VRAM |
+| large-v3 fp16 | 10.4 | reference | 70 % | 13–22× | 4.3 GB VRAM |
+| large-v3-turbo int8 (default for English without a GPU) | 12.7 | 6.5 % different, more wrong words | 59 % | 27–60× | 1.2 GB VRAM |
+| small int8, CPU | 11.5 | not suitable | 80 % | 7–9× on CPU | 0.7 GB RAM |
+
+Batched inference is off: it only adds speed, and in our tests it either dropped speech at the end of a window or lowered accuracy.
 
 **Translation EN→TR** (chrF ↑, sentence-level translation)
 
@@ -39,7 +41,7 @@ Measured against official subtitles on short clips (≈2.5 min of audio, RTX 308
 
 1. Download or clone this repository.
 2. Double-click **`install.bat`**. It checks and installs only what is missing:
-   Python 3.12, a virtual environment with the packages, NVIDIA CUDA/cuDNN libraries (if you have an NVIDIA GPU), FFmpeg, Ollama, the translation model recommended for your GPU and the speech model. It also adds a **SUB_AI** shortcut to your desktop.
+   Python 3.12, a virtual environment with the packages, NVIDIA CUDA/cuDNN libraries (if you have an NVIDIA GPU), FFmpeg, Ollama, the translation model recommended for your GPU and the speech model.
 
 <details>
 <summary>Manual installation (Windows / Linux / macOS)</summary>
@@ -59,12 +61,12 @@ Also install [FFmpeg](https://www.ffmpeg.org/download.html) (`ffmpeg` and `ffpro
 
 ### App (recommended)
 
-Double-click the **SUB_AI** desktop shortcut (or `SUB_AI.bat`, or run `python app.py`). A page opens in your browser:
+Double-click **`SUB_AI.bat`** (or run `python app.py`). A page opens in your browser (it only listens on 127.0.0.1):
 
-1. Pick a video from the `inputs` folder or paste a full path (small files can also be dropped in; large movies should be picked from the list, uploading copies the file).
+1. Press **Browse…** to pick a video anywhere on your PC (or choose one from the `inputs` folder, or drop a small file onto the preview).
 2. Choose the spoken language (or auto-detect), the subtitle language and the translation model.
 3. Optionally tick **burn into video**.
-4. Press **Start**. When it's done, download the `.srt` from the page or open the `outputs` folder.
+4. Press **Create subtitles**. New lines appear on the preview as they are made; when it's done, download the `.srt` or open the output folder.
 
 In VLC: open the video → **Subtitle → Add Subtitle File…** → select the `.srt`.
 
@@ -113,8 +115,8 @@ Put a video and its official subtitles in `bench/` (`clip.mkv`, `clip.en.srt`, o
 
 SUB_AI, altyazısı olmayan film ve dizilere **doğru zamanlanmış `.srt` altyazı** üretir ve yerel bir yapay zekâ modeliyle (Ollama) **tutarlı şekilde Türkçeye çevirir**. Her şey kendi bilgisayarında çalışır, hiçbir veri dışarı gönderilmez (internet sadece modelleri bir kez indirmek için gerekir).
 
-- **Kurulum:** `install.bat` dosyasına çift tıkla; eksik olanları kurar ve masaüstüne **SUB_AI** kısayolu ekler.
-- **Kullanım:** Kısayola çift tıkla, videoyu seç, dilleri ayarla, **Başlat**'a bas. VLC'de *Altyazı → Altyazı Dosyası Ekle…* ile `.srt` dosyasını aç.
+- **Kurulum:** `install.bat` dosyasına çift tıkla; eksik olanları kurar.
+- **Kullanım:** `SUB_AI.bat` dosyasına çift tıkla, videoyu seç, dilleri ayarla, **Başlat**'a bas. VLC'de *Altyazı → Altyazı Dosyası Ekle…* ile `.srt` dosyasını aç.
 - Arayüz sistem diline göre Türkçe/İngilizce açılır; *Gelişmiş* bölümünden değiştirilebilir.
 
 ## License

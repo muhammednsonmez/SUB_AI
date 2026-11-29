@@ -149,6 +149,17 @@ class Cancelled(Exception):
 CANCEL = threading.Event()
 
 
+EVENT_HOOK = None  # arayüz canlı önizleme için: EVENT_HOOK(tür, *veri)
+
+
+def emit(kind, *data):
+    if EVENT_HOOK:
+        try:
+            EVENT_HOOK(kind, *data)
+        except Exception:
+            pass
+
+
 def check_cancel():
     if CANCEL.is_set():
         raise Cancelled("İşlem kullanıcı tarafından iptal edildi.")
@@ -174,7 +185,7 @@ def probe(video_path):
          "stream=index,codec_type,codec_name,channels,width,height,color_transfer,pix_fmt"
          ":stream_disposition=attached_pic:stream_tags=language,title:format=duration",
          "-of", "json", str(video_path)],
-        capture_output=True, text=True)
+        capture_output=True, text=True, encoding="utf-8", errors="replace")
     if r.returncode != 0:
         err("ffprobe başarısız (FFmpeg kurulu ve PATH'te mi?):\n" + r.stderr[-500:])
         sys.exit(1)
@@ -474,10 +485,10 @@ def extract_audio(video_path, audio_path, audio_n, channels, limit=None):
         af = "pan=mono|c0=FC,highpass=f=100,lowpass=f=7500,dynaudnorm"
     else:
         af = "highpass=f=80,lowpass=f=7500,dynaudnorm"
-    r = subprocess.run(base + ["-af", af] + tail, capture_output=True, text=True)
+    r = subprocess.run(base + ["-af", af] + tail, capture_output=True, text=True, encoding="utf-8", errors="replace")
     if r.returncode != 0 and channels >= 6:
         warn("Center kanal filtresi başarısız, standart karışıma dönülüyor...")
-        r = subprocess.run(base + tail, capture_output=True, text=True)
+        r = subprocess.run(base + tail, capture_output=True, text=True, encoding="utf-8", errors="replace")
     if r.returncode != 0 or not audio_path.exists():
         err("Ses çıkarılamadı:\n" + r.stderr[-1200:])
         sys.exit(1)
@@ -553,7 +564,9 @@ class Transcriber:
 
         prompt = ("Names and terms: " + ", ".join(names[:40]) + ".") if names else None
         print(f"{Fore.YELLOW}Transkript çıkarılıyor... (dil: {language or 'otomatik'}){Style.RESET_ALL}")
-        extra = {"batch_size": self.batch_size} if self.pipe else {}
+        # without_timestamps=False: batched mod aksi halde 30 sn'lik pencerede ilk cümlelerden sonra durup
+        # konuşmanın kalanını atabiliyor (Türkçe testte görüldü)
+        extra = {"batch_size": self.batch_size, "without_timestamps": False} if self.pipe else {}
         segments, inf = (self.pipe or self.model).transcribe(
             audio,
             **extra,
@@ -568,6 +581,7 @@ class Transcriber:
             hallucination_silence_threshold=2.0,
         )
         print(f"Dil: {Fore.MAGENTA}{inf.language.upper()}{Style.RESET_ALL} | Süre: {inf.duration:.0f}s")
+        emit("timeline", inf.duration, speech)
         out = []
         with tqdm(total=inf.duration, unit="s", desc="Transkript", ncols=80,
                   bar_format="{l_bar}{bar}| {n_fmt}/{total_fmt} [{elapsed}<{remaining}]") as pbar:
@@ -579,18 +593,75 @@ class Transcriber:
                     if not words:
                         words = [[round(seg.start, 3), round(seg.end, 3), " " + text]]
                     out.append({"start": round(seg.start, 3), "end": round(seg.end, 3), "text": text, "words": words})
+                    emit("seg", words[0][0], words[-1][1], text)
                 step = min(seg.end, inf.duration) - pbar.n
                 if step > 0:
                     pbar.update(step)
             if pbar.n < inf.duration:
                 pbar.update(inf.duration - pbar.n)
-        return {"version": 2, "language": inf.language, "duration": inf.duration,
+        return {"version": 2, "model": self.model_size, "language": inf.language, "duration": inf.duration,
                 "segments": dedupe(out), "speech": speech}
 
 
 # ---------------------------------------------------------------------------
 # Çeviri (Ollama, yerel LLM)
 # ---------------------------------------------------------------------------
+_OLLAMA_TRIED = False
+
+
+def ensure_ollama(url=None, wait=25):
+    """Ollama kurulu ama kapalıysa arka planda başlatır (Windows'ta pencere açmadan). Ulaşılabiliyorsa True."""
+    global _OLLAMA_TRIED
+    import shutil
+    base = (url or OLLAMA_URL).rstrip("/")
+
+    def up():
+        try:
+            with urllib.request.urlopen(base + "/api/tags", timeout=3):
+                return True
+        except Exception:
+            return False
+    if up():
+        return True
+    if _OLLAMA_TRIED or not any(h in base for h in ("localhost", "127.0.0.1")):
+        return False
+    _OLLAMA_TRIED = True
+    exe = shutil.which("ollama")
+    if not exe and os.name == "nt":
+        for c in (Path(os.environ.get("LOCALAPPDATA", "")) / "Programs" / "Ollama" / "ollama.exe",
+                  Path(os.environ.get("ProgramFiles", "")) / "Ollama" / "ollama.exe"):
+            if c.is_file():
+                exe = str(c)
+                break
+    if not exe:
+        return False
+    try:
+        flags = 0x08000000 if os.name == "nt" else 0  # CREATE_NO_WINDOW
+        subprocess.Popen([exe, "serve"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                         stdin=subprocess.DEVNULL, creationflags=flags)
+    except Exception:
+        return False
+    t = time.time()
+    while time.time() - t < wait:
+        time.sleep(1)
+        if up():
+            return True
+    return False
+
+
+def unload_llm(model, url=None):
+    """İş bitince çeviri modelini ekran kartı belleğinden boşaltır (Ollama normalde 30 dk tutar)."""
+    if not model:
+        return
+    try:
+        body = json.dumps({"model": model, "keep_alive": 0}).encode("utf-8")
+        req = urllib.request.Request((url or OLLAMA_URL).rstrip("/") + "/api/generate", data=body,
+                                     headers={"Content-Type": "application/json"})
+        urllib.request.urlopen(req, timeout=10).read()
+    except Exception:
+        pass
+
+
 class TranslationAbort(Exception):
     pass
 
@@ -718,6 +789,7 @@ class Translator:
         self.review_changed = 0
 
     def check(self):
+        ensure_ollama(self.url)
         try:
             with urllib.request.urlopen(self.url.rstrip("/") + "/api/tags", timeout=5) as r:
                 installed = [m["name"] for m in json.loads(r.read().decode("utf-8")).get("models", [])]
@@ -928,6 +1000,7 @@ class Translator:
                     save()
                     raise
                 save()
+                emit("tr", segs[j - 1]["text"], out[j - 1])
                 pbar.update(j - i)
                 i = j
 
@@ -1106,7 +1179,7 @@ def run_ffmpeg(cmd, duration=None, desc="Gömme"):
     log = OUTPUT_DIR / "_ffmpeg.log"
     cancelled = False
     with open(log, "w", encoding="utf-8", errors="replace") as lf:
-        p = subprocess.Popen(full, stdout=subprocess.PIPE, stderr=lf, text=True, cwd=str(OUTPUT_DIR))
+        p = subprocess.Popen(full, stdout=subprocess.PIPE, stderr=lf, text=True, encoding="utf-8", errors="replace", cwd=str(OUTPUT_DIR))
         pbar = tqdm(total=duration, unit="s", desc=desc, ncols=80,
                     bar_format="{l_bar}{bar}| {n_fmt}/{total_fmt} [{elapsed}<{remaining}]") if duration else None
         for line in p.stdout:
@@ -1139,7 +1212,7 @@ def run_ffmpeg(cmd, duration=None, desc="Gömme"):
 def nvenc_works():
     try:
         r = subprocess.run(["ffmpeg", "-hide_banner", "-f", "lavfi", "-i", "color=c=black:s=320x240:d=0.5",
-                            "-c:v", "h264_nvenc", "-f", "null", "-"], capture_output=True, text=True)
+                            "-c:v", "h264_nvenc", "-f", "null", "-"], capture_output=True, text=True, encoding="utf-8", errors="replace")
         return r.returncode == 0
     except Exception:
         return False
@@ -1248,16 +1321,27 @@ def list_videos():
     return sorted(f for f in INPUT_DIR.iterdir() if f.suffix.lower() in VIDEO_EXTENSIONS)
 
 
-WHISPER_MODELS = {"1": "large-v3-turbo", "2": "large-v3", "3": "medium", "4": "small"}
-# Benchmark sonucu: turbo + int8 + batched -> large-v3'e göre ~1/3 VRAM, ~4x hız, daha iyi senkron, WER +1 puan
+WHISPER_MODELS = {"1": "auto", "2": "large-v3-turbo", "3": "large-v3", "4": "medium", "5": "small"}
+# Benchmark (İngilizce + Türkçe klipler, resmi altyazıya karşı):
+#  - large-v3 int8: en doğru (EN WER %10, TR hatasız), ~2.4 GB VRAM, GPU'da ~15-18x gerçek zaman
+#  - turbo: ~2x hızlı, ~1.2 GB VRAM ama EN WER %12-13 ve Türkçede kelime hatası (yapmayayım -> yapmayın)
+#  - batched mod: zaman damgasız çalışınca konuşmanın sonunu atabiliyor; düzeltilince doğruluk ve senkron düştü.
+#    Sadece hız kazandırdığı için varsayılan KAPALI.
 WHISPER_COMPUTE_GPU = "int8_float16"
-WHISPER_BATCH = 8
+WHISPER_BATCH = 0
+
+
+def auto_whisper(lang, gpu=True):
+    """GPU varsa her dilde large-v3 (int8). GPU yoksa hız için İngilizcede turbo, diğer dillerde large-v3."""
+    if gpu:
+        return "large-v3"
+    return "large-v3-turbo" if (lang or "").lower().startswith("en") else "large-v3"
 
 
 def pick_model(use_gpu):
     default = "1"
-    print(f"{Fore.CYAN}WHISPER MODELİ:{Style.RESET_ALL} [1] large-v3-turbo (önerilen: hızlı, hafif) "
-          "| [2] large-v3 (en doğru, daha ağır) | [3] medium | [4] small")
+    print(f"{Fore.CYAN}WHISPER MODELİ:{Style.RESET_ALL} [1] otomatik (GPU: large-v3; GPU yoksa İngilizcede turbo) "
+          "| [2] large-v3-turbo | [3] large-v3 | [4] medium | [5] small")
     c = ask(f"Model [Enter = {WHISPER_MODELS[default]}]: ", default).lower()
     return WHISPER_MODELS.get(c, c if c in WHISPER_MODELS.values() else WHISPER_MODELS[default])
 
@@ -1326,6 +1410,9 @@ def main():
         print("-" * 30)
         src = ask("Kaynak dil (Enter = otomatik, örn. en): ").lower() or None
         audio_n = choose_audio(meta["audios"], src)
+        if model_size == "auto":
+            model_size = auto_whisper(src or meta["audios"][audio_n]["lang"], use_gpu)
+            print(f"Konuşma tanıma modeli: {model_size}")
     tgt = ask("Hedef dil (Enter = tr, 'yok' = çeviri yapma): ", "tr").lower()
     if tgt in ("yok", "none", "-", "no"):
         tgt = None
@@ -1497,7 +1584,7 @@ def selftest():
         src = v
         if meta["duration"] > 120:
             r = subprocess.run(["ffmpeg", "-hide_banner", "-y", "-t", "90", "-i", str(v), "-map", "0:v:0",
-                                "-map", "0:a", "-c", "copy", "-sn", "-dn", str(clip_path)], capture_output=True, text=True)
+                                "-map", "0:a", "-c", "copy", "-sn", "-dn", str(clip_path)], capture_output=True, text=True, encoding="utf-8", errors="replace")
             if r.returncode != 0 or not clip_path.exists():
                 raise RuntimeError("Kısa kesit çıkarılamadı: " + r.stderr[-200:])
             src, meta = clip_path, probe(clip_path)
@@ -1520,9 +1607,9 @@ def selftest():
 
     def s_whisper():
         if S.get("gpu"):
-            S["tr"] = Transcriber("large-v3-turbo", True, compute_type=WHISPER_COMPUTE_GPU,
+            S["tr"] = Transcriber("large-v3", True, compute_type=WHISPER_COMPUTE_GPU,
                                   allow_cpu_fallback=False, batch_size=WHISPER_BATCH)
-            return "large-v3-turbo / GPU"
+            return "large-v3 / GPU"
         S["tr"] = Transcriber("large-v3-turbo", False, batch_size=WHISPER_BATCH)
         return "large-v3-turbo / CPU"
 

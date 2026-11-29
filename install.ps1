@@ -150,21 +150,10 @@ if ($ollama) {
 
 # --------------------------------------------------------------------------- Whisper modeli
 Step "Konusma tanima modeli" "Speech recognition model"
-Say "  large-v3-turbo indiriliyor/kontrol ediliyor (~1.6 GB, ilk seferde)..." "  Downloading/checking large-v3-turbo (~1.6 GB, first time only)..."
-& $venvPy -c "from faster_whisper import WhisperModel; WhisperModel('large-v3-turbo', device='cpu', compute_type='int8'); print('ok')"
+Say "  large-v3 indiriliyor/kontrol ediliyor (~3 GB, ilk seferde)..." "  Downloading/checking large-v3 (~3 GB, first time only)..."
+& $venvPy -c "from faster_whisper import WhisperModel; WhisperModel('large-v3', device='cpu', compute_type='int8'); print('ok')"
 if ($LASTEXITCODE -ne 0) { Warn "Model indirilemedi; ilk calistirmada tekrar denenecek." "Model download failed; it will be retried on first use." } else { Ok "Model hazir." "Model ready." }
 
-# --------------------------------------------------------------------------- Kisayol / shortcut
-Step "Masaustu kisayolu" "Desktop shortcut"
-try {
-    $desk = [Environment]::GetFolderPath("Desktop")
-    $sc = (New-Object -ComObject WScript.Shell -ErrorAction Stop).CreateShortcut((Join-Path $desk "SUB_AI.lnk"))
-    $sc.TargetPath = Join-Path $PSScriptRoot "SUB_AI.bat"
-    $sc.WorkingDirectory = $PSScriptRoot
-    $sc.Save()
-    Ok "Masaustune 'SUB_AI' kisayolu eklendi." "Added 'SUB_AI' shortcut to the desktop."
-} catch { Warn "Kisayol olusturulamadi." "Could not create the shortcut." }
-
 Write-Host ""
-Say "Kurulum tamamlandi. Baslatmak icin masaustundeki SUB_AI kisayoluna cift tikla." "Setup complete. Double-click the SUB_AI shortcut on your desktop to start." "Green"
+Say "Kurulum tamamlandi. Baslatmak icin klasordeki SUB_AI.bat dosyasina cift tikla." "Setup complete. Double-click SUB_AI.bat in this folder to start." "Green"
 Read-Host "Enter"

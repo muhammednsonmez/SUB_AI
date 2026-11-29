@@ -45,13 +45,12 @@ MEDIA_EXT = M.VIDEO_EXTENSIONS | {".wav", ".mp3", ".m4a", ".flac"}
 CONFIGS = [
     {"name": "large-v3 fp16 (referans)", "model": "large-v3", "gpu": True, "ct": "float16", "batch": 0},
     {"name": "large-v3 int8", "model": "large-v3", "gpu": True, "ct": "int8_float16", "batch": 0},
-    {"name": "large-v3 int8 batched", "model": "large-v3", "gpu": True, "ct": "int8_float16", "batch": 8},
     {"name": "turbo fp16", "model": "large-v3-turbo", "gpu": True, "ct": "float16", "batch": 0},
     {"name": "turbo int8", "model": "large-v3-turbo", "gpu": True, "ct": "int8_float16", "batch": 0},
-    {"name": "turbo int8 batched", "model": "large-v3-turbo", "gpu": True, "ct": "int8_float16", "batch": 8},
-    {"name": "turbo CPU int8 batched", "model": "large-v3-turbo", "gpu": False, "ct": "int8", "batch": 8},
-    {"name": "medium CPU int8 batched", "model": "medium", "gpu": False, "ct": "int8", "batch": 8},
+    {"name": "turbo CPU int8", "model": "large-v3-turbo", "gpu": False, "ct": "int8", "batch": 0},
     {"name": "small CPU int8", "model": "small", "gpu": False, "ct": "int8", "batch": 0},
+    # batched mod varsayılan olarak kapalı (konuşma atabiliyor / doğruluk düşüyor); karşılaştırma için:
+    {"name": "large-v3 int8 batched", "model": "large-v3", "gpu": True, "ct": "int8_float16", "batch": 8},
 ]
 
 
@@ -107,6 +106,22 @@ def wer(ref_text, hyp_text):
             cur[j] = min(prev[j] + 1, cur[j - 1] + 1, prev[j - 1] + (ri != h[j - 1]))
         prev = cur
     return 100.0 * prev[-1] / len(r)
+
+
+def write_diff(ref_text, hyp_text, path, ctx=6):
+    """Referansla farklı yazılan yerleri bağlamıyla listeler (insan incelemesi için)."""
+    import difflib
+    rw, hw = ref_text.split(), hyp_text.split()
+    rn = [" ".join(norm_words(w)) for w in rw]
+    hn = [" ".join(norm_words(w)) for w in hw]
+    out = []
+    for op, i1, i2, j1, j2 in difflib.SequenceMatcher(None, rn, hn, autojunk=False).get_opcodes():
+        if op == "equal":
+            continue
+        pre = " ".join(rw[max(0, i1 - ctx):i1])
+        post = " ".join(rw[i2:i2 + ctx])
+        out.append(f"...{pre} [{' '.join(rw[i1:i2]) or '∅'} → {' '.join(hw[j1:j2]) or '∅'}] {post}...")
+    Path(path).write_text(f"{len(out)} fark\n\n" + "\n".join(out), encoding="utf-8")
 
 
 def merge_intervals(iv):
@@ -233,7 +248,7 @@ def chrf(hyp, ref, n=6, beta=2.0):
 def gpu_used_mb():
     try:
         r = subprocess.run(["nvidia-smi", "--query-gpu=memory.used", "--format=csv,noheader,nounits"],
-                           capture_output=True, text=True, timeout=10)
+                           capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=10)
         return sum(int(x) for x in r.stdout.split() if x.strip().isdigit())
     except Exception:
         return None
@@ -332,7 +347,7 @@ def ollama_installed():
 # ---------------------------------------------------------------------------
 # Ana akış
 # ---------------------------------------------------------------------------
-def find_clips(target):
+def find_clips(target, pseudo=False):
     clips = []
     for f in sorted(BENCH.iterdir()) if BENCH.exists() else []:
         if f.suffix.lower() not in MEDIA_EXT:
@@ -344,6 +359,9 @@ def find_clips(target):
                 refs[lang] = s
         src = next((lang for lang in refs if lang != target), None)
         if not src and target not in refs:
+            if pseudo:
+                clips.append({"media": f, "src": None, "src_ref": None, "tgt_ref": None, "pseudo": True})
+                continue
             M.warn(f"{f.name}: altyazı yok (örn. {f.stem}.en.srt veya {f.stem}.{target}.srt), atlanıyor.")
             continue
         clips.append({"media": f, "src": src, "src_ref": refs.get(src), "tgt_ref": refs.get(target)})
@@ -360,6 +378,10 @@ def main():
     ap.add_argument("--only", default="", help="ayar adında geçen metin (virgülle birden çok)")
     ap.add_argument("--llm", default=M.OLLAMA_MODEL, help="virgülle ayrılmış Ollama modelleri")
     ap.add_argument("--target", default="tr")
+    ap.add_argument("--dir", default="", help="klip klasörü (varsayılan: bench)")
+    ap.add_argument("--pseudo-ref", action="store_true",
+                    help="altyazısı olmayan klipleri de ölç: ilk ayarın çıktısı referans olur (sapma ölçümü)")
+    ap.add_argument("--lang", default="", help="altyazısız kliplerin konuşma dili (örn. tr)")
     ap.add_argument("--skip-llm", action="store_true")
     ap.add_argument("--review", action="store_true", help="çeviri kontrol turunu da ölç (önce/sonra)")
     ap.add_argument("--worker", nargs=4)
@@ -367,10 +389,14 @@ def main():
     if a.worker:
         worker(*a.worker)
         return
+    global BENCH, RES
+    if a.dir:
+        BENCH = Path(a.dir).resolve()
+        RES = BENCH / "results"
 
     BENCH.mkdir(exist_ok=True)
     RES.mkdir(parents=True, exist_ok=True)
-    clips = find_clips(a.target)
+    clips = find_clips(a.target, a.pseudo_ref)
     if not clips:
         M.err("bench/ klasöründe uygun klip yok. Dosyanın başındaki açıklamaya bak.")
         return
@@ -397,8 +423,11 @@ def main():
         audio = RES / f"{stem}.wav"
         M.extract_audio(media, audio, audio_n, meta["audios"][audio_n]["ch"] if meta["audios"] else 2, limit=limit)
         dur = min(meta["duration"] or limit, limit)
-        ref = [c for c in parse_srt(clip["src_ref"] or clip["tgt_ref"]) if c[0] < dur]
+        pseudo = clip.get("pseudo", False)
+        ref = [] if pseudo else [c for c in parse_srt(clip["src_ref"] or clip["tgt_ref"]) if c[0] < dur]
         ref_text = " ".join(t for _, _, t in ref) if clip["src_ref"] else None
+        if pseudo and a.lang:
+            clip["src"] = a.lang
         rows, best_data = [], None
         for cfg in configs:
             M.info(f"--- {cfg['name']} ---")
@@ -412,6 +441,10 @@ def main():
             cues = M.words_to_cues(data["segments"], data.get("speech"))
             safe = re.sub(r"[^\w.-]+", "_", cfg["name"])
             hyp = M.write_srt(cues, RES / f"{stem}.{safe}.srt")
+            if pseudo and not ref:  # ilk başarılı ayar referans olur
+                ref, ref_text = hyp, " ".join(t for _, _, t in hyp)
+            elif pseudo:
+                write_diff(ref_text, " ".join(t for _, _, t in hyp), RES / f"{stem}.diff.{safe}.txt")
             row.update(wer=wer(ref_text, " ".join(t for _, _, t in hyp)) if ref_text else None, speed=dur / max(out["run_s"], 1e-6),
                        load_s=out["load_s"], lines=len(hyp), **timing(ref, hyp))
             if ref_text:
